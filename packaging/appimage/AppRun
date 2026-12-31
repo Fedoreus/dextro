@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# AppImage entrypoint: delegates to the bundled Dextro wrapper.
+# Expects adb and scrcpy (via Flatpak com.genymobile.scrcpy) on the host.
+set -euo pipefail
+
+APPDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if ! command -v adb >/dev/null 2>&1 && [[ ! -x /usr/sbin/adb ]]; then
+    echo "dextro: adb is missing on the host" >&2
+    exit 2
+fi
+
+if ! command -v flatpak >/dev/null 2>&1 && [[ ! -x /usr/sbin/flatpak ]]; then
+    echo "dextro: flatpak (for com.genymobile.scrcpy) is missing on the host" >&2
+    exit 3
+fi
+
+exec "${APPDIR}/bin/dextro" "$@"

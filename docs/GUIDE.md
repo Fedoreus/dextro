@@ -1,0 +1,86 @@
+# Dextro user guide
+
+I wrote Dextro so I can plug my Galaxy phone into my Linux laptop over USB-C and get Samsung DeX (or a plain screen mirror) on my monitor without remembering a dozen `scrcpy` flags. It wraps `scrcpy`, keeps configuration to three main choices, and opens a small plug-in dialog when the phone connects.
+
+## Requirements
+
+- Linux desktop on Wayland (tested on Fedora Silverblue / Bluefin with GNOME).
+- `adb` (Android platform-tools).
+- `scrcpy` 5.x from Flatpak (`com.genymobile.scrcpy`), e.g. `flatpak install com.genymobile.scrcpy`.
+- `zenity` for the plug-in dialog, plus Python 3.11+ (already present on Fedora).
+
+## Install from the tarball
+
+```bash
+tar -xzf dextro-<version>.tar.gz
+cd dextro-<version>
+./packaging/tar/install.sh            # installs into ~/.local/bin (use --prefix DIR to change)
+```
+
+`install.sh` copies `dextro` and `dextro-watch`, enables `dextro-watch.service` under `systemd --user`, and grants Flatpak `scrcpy` USB access (`flatpak override --user --device=all com.genymobile.scrcpy`). Make sure `~/.local/bin` is on your `PATH`.
+
+## One-time phone setup
+
+1. Open **Settings → About phone → Software information** and tap **Build number** seven times to unlock **Developer options**.
+2. Open **Settings → Developer options** and enable **USB debugging**.
+3. If the phone only charges and the **USB connection** menu is greyed out, turn off **Settings → Security and privacy → Auto Blocker** and reboot the phone once.
+4. Plug the phone in over a data-capable USB-C cable, unlock it, tick **Always allow from this computer**, and tap **Allow**.
+
+## BIOS note for Thunderbolt laptops
+
+On ThinkPad-class laptops with Thunderbolt 3 ports, USB-C may charge without enumerating the phone. Set BIOS **Thunderbolt Security Level** to **No Security**. On Silverblue/Bluefin with Alpine Ridge controllers, also add kernel arguments and reboot (details in [docs/usb-bringup.md](usb-bringup.md)):
+
+```bash
+rpm-ostree kargs --append-if-missing=pci=realloc --append-if-missing=pcie_port_pm=off
+```
+
+## Using Dextro
+
+Check the link first with `dextro --status` (or `bin/dextro --status` from a repo checkout):
+
+```text
+dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex
+```
+
+- **Plug-in dialog:** With `dextro-watch.service` running, plugging in the phone opens a dialog with **DeX desktop on this screen**, **Mirror phone screen**, **Charge & transfer only**, and **[ ] always do the last choice** (which saves `skip = true` in `dextro.local.toml` and runs your previous choice automatically next time; set `skip = false` to bring the dialog back).
+- **Manual run:** Run `dextro` (or `bin/dextro`) with optional overrides: `--mode`, `--transport`, `--quality`, or `--print-cmd`. If DeX fails to start within 15 seconds, Dextro falls back to mirror automatically.
+
+Settings live in `dextro.toml` (overlaid by `dextro.local.toml`) in `~/.config/dextro/` for `~/.local/bin` installs, or the repo root when running `bin/dextro`:
+
+| Setting | Values | Default | What it controls |
+|---|---|---|---|
+| `mode` | `dex`, `mirror` | `dex` | Virtual DeX display (`1440x900/240`) or plain phone screen mirror |
+| `transport` | `usb`, `wifi` | `usb` | USB-C cable (lowest latency) or ADB over Wi-Fi |
+| `quality` | `fast`, `balanced`, `sharp` | `sharp` | H.265 stream: 16M/30fps, 40M/60fps, or 80M/60fps |
+| `audio` | `false`, `true` | `false` | `false` passes `--no-audio` so sound stays on the phone |
+
+## Wi-Fi fallback
+
+Keep the phone and laptop on the same Wi-Fi, enable **Developer options → Wireless debugging**, tap **Pair device with pairing code**, and pair once:
+
+```bash
+adb pair <phone-ip>:<pair-port>
+dextro --transport wifi
+```
+
+Dextro discovers the paired phone over mDNS (`_adb-tls-connect._tcp`) and saves its address in `dextro.local.toml`. If mDNS is blocked, run `adb connect <phone-ip>:<connect-port>` (or `adb tcpip 5556` while plugged in over USB) and set `[wifi] host = "<phone-ip>"` in `dextro.local.toml`.
+
+## Troubleshooting (no device found)
+
+If `dextro --status` prints `dextro: none ...` or `dextro` says no device was found, check these five things in order:
+
+| # | Symptom / check | Fix |
+|---|---|---|
+| 1 | `adb devices -l` shows `unauthorized` | Unlock the phone and accept the **Allow USB debugging** RSA prompt. |
+| 2 | `lsusb \| grep 04e8` is empty; phone only charges | Swap to a data cable, turn off **Auto Blocker** on the phone, and reboot the phone. |
+| 3 | `lsusb` empty on a Thunderbolt 3 USB-C port | Set BIOS Thunderbolt Security to **No Security**, apply the `pci=realloc pcie_port_pm=off` kargs, and reboot. |
+| 4 | `adb devices` works, but `scrcpy` cannot find the USB serial | Run `flatpak override --user --device=all com.genymobile.scrcpy`. |
+| 5 | Wi-Fi mode fails to connect | Confirm Wireless debugging is on, re-check the port, or re-run `adb pair <ip>:<pair-port>`. |
+
+## Uninstall
+
+```bash
+./packaging/tar/uninstall.sh          # pass --prefix DIR if you installed elsewhere
+```
+
+This stops and removes `dextro-watch.service` and deletes `dextro` and `dextro-watch`, leaving `dextro.local.toml` in place.

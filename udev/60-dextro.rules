@@ -1,0 +1,5 @@
+# Optional reference udev rule — not required for Dextro to work.
+# This rule only grants my user session access to Samsung USB devices (vendor 04e8);
+# it does not start the plug-in dialog (bin/dextro-watch watches ADB instead so both
+# USB and Wi-Fi connections are covered).
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0660", TAG+="uaccess"

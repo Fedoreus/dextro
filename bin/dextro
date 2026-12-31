@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""Dextro wrapper around scrcpy for my Galaxy S25 Ultra."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import selectors
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
+    CONFIG_DIR = REPO_ROOT
+elif REPO_ROOT == Path.home() / ".local":
+    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
+else:
+    CONFIG_DIR = REPO_ROOT
+CONFIG_PATH = CONFIG_DIR / "dextro.toml"
+LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
+FLATPAK_APP = "com.genymobile.scrcpy"
+DEX_FAIL_WINDOW_SECS = 15.0
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "dex",
+    "transport": "usb",
+    "quality": "sharp",
+    "audio": False,
+    "display": {
+        "width": 1440,
+        "height": 900,
+        "dpi": 240,
+    },
+    "wifi": {
+        "adb_port": 5556,
+    },
+}
+
+QUALITY_PROFILES: dict[str, tuple[str, str, int]] = {
+    "fast": ("h265", "16M", 30),
+    "balanced": ("h265", "40M", 60),
+    "sharp": ("h265", "80M", 60),
+}
+
+# Keys a config file may set; [wifi].host and [dialog] are optional and have no default.
+ALLOWED_KEYS: dict[str, Any] = {
+    "mode": None,
+    "transport": None,
+    "quality": None,
+    "audio": None,
+    "display": {"width", "height", "dpi"},
+    "wifi": {"adb_port", "host"},
+    "dialog": {"skip", "last"},
+}
+
+VALID_MODES = ("dex", "mirror")
+VALID_TRANSPORTS = ("usb", "wifi")
+VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge two config dicts recursively without mutating the inputs."""
+    merged: dict[str, Any] = {}
+    for key, value in base.items():
+        merged[key] = dict(value) if isinstance(value, dict) else value
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = dict(value) if isinstance(value, dict) else value
+    return merged
+
+
+def check_unknown_keys(data: dict[str, Any], filename: str) -> None:
+    """Reject keys I do not know, so a typo is an error instead of a silent no-op."""
+    for key, value in data.items():
+        if key not in ALLOWED_KEYS:
+            print(f"dextro: unknown key {key!r} in {filename}", file=sys.stderr)
+            sys.exit(2)
+        allowed = ALLOWED_KEYS[key]
+        if allowed is not None and isinstance(value, dict):
+            for sub in value:
+                if sub not in allowed:
+                    print(f"dextro: unknown key {key}.{sub} in {filename}", file=sys.stderr)
+                    sys.exit(2)
+
+
+def load_config() -> dict[str, Any]:
+    """Load dextro.toml from the repo root and overlay dextro.local.toml if present."""
+    cfg = deep_merge(DEFAULT_CONFIG, {})
+    for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
+        if not path.exists():
+            continue
+        try:
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, ValueError) as exc:
+            # ValueError covers TOMLDecodeError and UnicodeDecodeError.
+            print(f"dextro: failed to read {path.name}: {exc}", file=sys.stderr)
+            sys.exit(2)
+        check_unknown_keys(data, path.name)
+        cfg = deep_merge(cfg, data)
+    return cfg
+
+
+def is_pos_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def validate_config(cfg: dict[str, Any]) -> None:
+    """Validate merged config values; exit 2 on any bad setting."""
+    if cfg.get("mode") not in VALID_MODES:
+        print(
+            f"dextro: invalid mode {cfg.get('mode')!r} (expected one of {', '.join(VALID_MODES)})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if cfg.get("transport") not in VALID_TRANSPORTS:
+        print(
+            f"dextro: invalid transport {cfg.get('transport')!r} "
+            f"(expected one of {', '.join(VALID_TRANSPORTS)})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if cfg.get("quality") not in QUALITY_PROFILES:
+        print(
+            f"dextro: invalid quality {cfg.get('quality')!r} "
+            f"(expected one of {', '.join(QUALITY_PROFILES)})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not isinstance(cfg.get("audio"), bool):
+        print(f"dextro: invalid audio setting {cfg.get('audio')!r} (expected boolean)", file=sys.stderr)
+        sys.exit(2)
+
+    display = cfg.get("display")
+    if not isinstance(display, dict) or not all(
+        is_pos_int(display.get(k)) for k in ("width", "height", "dpi")
+    ):
+        print("dextro: invalid [display] settings (width, height, dpi must be positive integers)", file=sys.stderr)
+        sys.exit(2)
+
+    wifi = cfg.get("wifi")
+    if not isinstance(wifi, dict):
+        print("dextro: invalid [wifi] section", file=sys.stderr)
+        sys.exit(2)
+    adb_port = wifi.get("adb_port")
+    if not is_pos_int(adb_port) or adb_port > 65535:
+        print(f"dextro: invalid [wifi].adb_port {adb_port!r}", file=sys.stderr)
+        sys.exit(2)
+    host = wifi.get("host")
+    if host is not None and (not isinstance(host, str) or not host.strip()):
+        print(f"dextro: invalid [wifi].host {host!r}", file=sys.stderr)
+        sys.exit(2)
+
+    dialog = cfg.get("dialog")
+    if dialog is not None:
+        if not isinstance(dialog, dict):
+            print("dextro: invalid [dialog] section", file=sys.stderr)
+            sys.exit(2)
+        skip = dialog.get("skip")
+        if skip is not None and not isinstance(skip, bool):
+            print(
+                f"dextro: invalid [dialog].skip {skip!r} (expected boolean)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        last = dialog.get("last")
+        if last is not None and last not in VALID_DIALOG_ACTIONS:
+            print(
+                f"dextro: invalid [dialog].last {last!r} "
+                f"(expected one of {', '.join(VALID_DIALOG_ACTIONS)})",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+
+def find_tool(name: str, fallback: str | None = None) -> str | None:
+    """Locate an executable on PATH, with an optional fixed fallback path."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if fallback and os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    return None
+
+
+def ensure_wayland_env() -> None:
+    """Export WAYLAND_DISPLAY if unset so scrcpy opens on my Wayland session."""
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+
+
+def check_scrcpy_installed() -> None:
+    """Ensure Flatpak and com.genymobile.scrcpy are available; exit 3 if missing."""
+    flatpak = find_tool("flatpak", "/usr/sbin/flatpak")
+    if not flatpak:
+        print("dextro: flatpak is not installed", file=sys.stderr)
+        sys.exit(3)
+    res = subprocess.run(
+        [flatpak, "info", FLATPAK_APP],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(f"dextro: {FLATPAK_APP} is not installed in Flatpak", file=sys.stderr)
+        sys.exit(3)
+
+
+def list_adb_devices_detailed(adb: str) -> list[tuple[str, str, dict[str, str]]]:
+    """Return (serial, state, props) tuples from `adb devices -l`."""
+    try:
+        res = subprocess.run(
+            [adb, "devices", "-l"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+
+    devices: list[tuple[str, str, dict[str, str]]] = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            props: dict[str, str] = {}
+            for token in parts[2:]:
+                if ":" in token:
+                    k, v = token.split(":", 1)
+                    props[k] = v
+            devices.append((parts[0], parts[1], props))
+    return devices
+
+
+def list_adb_devices(adb: str) -> list[tuple[str, str]]:
+    """Return (serial, state) pairs from `adb devices -l`."""
+    return [(serial, state) for serial, state, _ in list_adb_devices_detailed(adb)]
+
+
+def read_usb_speed(usb_port: str | None) -> str:
+    """Read /sys/bus/usb/devices/<bus>-<port>/speed for a USB device."""
+    if not usb_port or "/" in usb_port or ".." in usb_port:
+        return "unknown"
+    sys_usb = Path(os.environ.get("DEXTRO_SYS_USB_DEVICES", "/sys/bus/usb/devices"))
+    speed_path = sys_usb / usb_port / "speed"
+    try:
+        value = speed_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+    return value or "unknown"
+
+
+def format_status(
+    cfg: dict[str, Any],
+    adb: str | None,
+    transport_explicit: bool = False,
+) -> str:
+    """Build the single-line --status report without launching scrcpy."""
+    devices = list_adb_devices_detailed(adb) if adb else []
+    ready = [(serial, props) for serial, state, props in devices if state == "device"]
+
+    def pick(transport: str) -> tuple[str, str, dict[str, str]] | None:
+        if transport == "usb":
+            for serial, props in ready:
+                if is_usb_serial(serial):
+                    return ("usb", serial, props)
+            return None
+        host = cfg["wifi"].get("host")
+        if host:
+            target = host if ":" in host else f"{host}:{cfg['wifi']['adb_port']}"
+            for serial, props in ready:
+                if serial == target:
+                    return ("wifi", serial, props)
+        for serial, props in ready:
+            if is_wifi_serial(serial):
+                return ("wifi", serial, props)
+        return None
+
+    preferred = cfg["transport"]
+    chosen = pick(preferred)
+    if chosen is None and not transport_explicit:
+        other = "wifi" if preferred == "usb" else "usb"
+        chosen = pick(other)
+
+    if chosen is None:
+        return f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']}"
+
+    transport, serial, props = chosen
+    model = props.get("model") or "unknown"
+    parts = ["dextro:", model, transport, serial]
+    if transport == "usb":
+        parts.append(f"speed={read_usb_speed(props.get('usb'))}")
+    parts.append(f"quality={cfg['quality']}")
+    parts.append(f"mode={cfg['mode']}")
+    return " ".join(parts)
+
+
+def is_usb_serial(serial: str) -> bool:
+    """True for a plain USB serial (excludes host:port and mDNS TLS services)."""
+    return ":" not in serial and not serial.endswith("._tcp")
+
+
+def is_wifi_serial(serial: str) -> bool:
+    """True for an `ip:port` or mDNS TLS serial."""
+    return not is_usb_serial(serial)
+
+
+def discover_mdns_wifi_serial(adb: str) -> str | None:
+    """Return the first _adb-tls-connect._tcp host:port from `adb mdns services`."""
+    try:
+        res = subprocess.run(
+            [adb, "mdns", "services"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+
+    for line in res.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 3 and parts[1] == "_adb-tls-connect._tcp":
+            return parts[2]
+    return None
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def save_wifi_host(serial: str) -> None:
+    """Persist the phone's Wi-Fi host (and port when present) into dextro.local.toml."""
+    host = serial
+    port: int | None = None
+    if ":" in serial:
+        host_part, port_part = serial.rsplit(":", 1)
+        if port_part.isdigit():
+            host = host_part
+            port = int(port_part)
+    if port is None:
+        # An mDNS service name (adb-...._tcp) is not an address I can reconnect to.
+        return
+
+    data: dict[str, Any] = {}
+    if LOCAL_CONFIG_PATH.exists():
+        try:
+            with LOCAL_CONFIG_PATH.open("rb") as fh:
+                loaded = tomllib.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+
+    wifi = data.get("wifi")
+    if not isinstance(wifi, dict):
+        wifi = {}
+    wifi["host"] = host
+    if port is not None:
+        wifi["adb_port"] = port
+    data["wifi"] = wifi
+
+    lines = ["# Local machine overrides written by Dextro; gitignored."]
+    top_scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
+    tables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
+
+    if top_scalars:
+        lines.append("")
+        for key, value in top_scalars:
+            lines.append(f"{key} = {_format_toml_value(value)}")
+
+    for section, table in tables:
+        lines.append("")
+        lines.append(f"[{section}]")
+        for key, value in table.items():
+            if not isinstance(value, dict):
+                lines.append(f"{key} = {_format_toml_value(value)}")
+
+    try:
+        LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        LOCAL_CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"dextro: warning: could not write {LOCAL_CONFIG_PATH.name}: {exc}", file=sys.stderr)
+
+
+def _adb_connect_and_verify(adb: str, serial: str) -> bool:
+    """Run `adb connect <serial>` and verify the serial is listed as `device`."""
+    try:
+        subprocess.run(
+            [adb, "connect", serial],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+    for dev_serial, state in list_adb_devices(adb):
+        if dev_serial == serial and state == "device":
+            return True
+    return False
+
+
+def resolve_device(cfg: dict[str, Any], adb: str) -> str:
+    """Resolve the target ADB serial for the configured transport; exit 2 if none."""
+    if cfg["transport"] == "usb":
+        for serial, state in list_adb_devices(adb):
+            if state == "device" and is_usb_serial(serial):
+                return serial
+        print("no USB device found (adb devices)", file=sys.stderr)
+        sys.exit(2)
+
+    wifi = cfg["wifi"]
+    host = wifi.get("host")
+    adb_port = wifi["adb_port"]
+
+    if host:
+        candidate = host if ":" in host else f"{host}:{adb_port}"
+        if _adb_connect_and_verify(adb, candidate):
+            save_wifi_host(candidate)
+            return candidate
+
+    mdns_serial = discover_mdns_wifi_serial(adb)
+    if mdns_serial and _adb_connect_and_verify(adb, mdns_serial):
+        save_wifi_host(mdns_serial)
+        return mdns_serial
+
+    for serial, state in list_adb_devices(adb):
+        if state == "device" and is_wifi_serial(serial):
+            save_wifi_host(serial)
+            return serial
+
+    print(
+        "dextro: no Wi-Fi device found (set wifi.host in dextro.local.toml "
+        "or enable Wireless debugging on the phone)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def resolve_device_passive(cfg: dict[str, Any], adb: str | None) -> str | None:
+    """Best-effort, side-effect-free serial lookup used by --print-cmd."""
+    if cfg["transport"] == "usb":
+        if not adb:
+            return None
+        for serial, state in list_adb_devices(adb):
+            if state == "device" and is_usb_serial(serial):
+                return serial
+        return None
+
+    wifi = cfg["wifi"]
+    host = wifi.get("host")
+    if host:
+        return host if ":" in host else f"{host}:{wifi['adb_port']}"
+
+    if adb:
+        for serial, state in list_adb_devices(adb):
+            if state == "device" and is_wifi_serial(serial):
+                return serial
+        return discover_mdns_wifi_serial(adb)
+    return None
+
+
+def build_scrcpy_cmd(cfg: dict[str, Any], serial: str | None) -> list[str]:
+    """Derive the complete scrcpy command line from Dextro's three settings."""
+    codec, bitrate, fps = QUALITY_PROFILES[cfg["quality"]]
+    cmd = [
+        "flatpak",
+        "run",
+        FLATPAK_APP,
+        f"--video-codec={codec}",
+        f"--video-bit-rate={bitrate}",
+        f"--max-fps={fps}",
+    ]
+    if not cfg["audio"]:
+        cmd.append("--no-audio")
+    if cfg["mode"] == "dex":
+        display = cfg["display"]
+        cmd.append(f"--new-display={display['width']}x{display['height']}/{display['dpi']}")
+    if serial:
+        cmd.extend(["-s", serial])
+    return cmd
+
+
+class SignalStopper:
+    """Capture SIGTERM/SIGINT and wake blocking waits via a non-blocking self-pipe."""
+
+    def __init__(self) -> None:
+        self.received_signal: int | None = None
+        self._r_fd, self._w_fd = os.pipe()
+        os.set_blocking(self._r_fd, False)
+        os.set_blocking(self._w_fd, False)
+
+    @property
+    def wakeup_fd(self) -> int:
+        return self._r_fd
+
+    def install(self) -> None:
+        signal.signal(signal.SIGTERM, self._handle)
+        signal.signal(signal.SIGINT, self._handle)
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        self.received_signal = signum
+        try:
+            os.write(self._w_fd, b"x")
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        for fd in (self._r_fd, self._w_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def stop_scrcpy_child(proc: subprocess.Popen[Any]) -> None:
+    """Stop both the flatpak launcher and the sandboxed scrcpy instance cleanly."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    flatpak = find_tool("flatpak", "/usr/sbin/flatpak")
+    if flatpak:
+        try:
+            subprocess.run(
+                [flatpak, "kill", FLATPAK_APP],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _was_externally_stopped(returncode: int, stopper: SignalStopper) -> bool:
+    if stopper.received_signal is not None:
+        return True
+    return returncode in (
+        -signal.SIGTERM,
+        -signal.SIGINT,
+        128 + signal.SIGTERM,
+        128 + signal.SIGINT,
+    )
+
+
+def run_mirror(cmd: list[str], stopper: SignalStopper) -> int:
+    """Launch scrcpy directly with inherited stdio so I see logs and the window."""
+    proc = subprocess.Popen(cmd)
+    selector = selectors.DefaultSelector()
+    selector.register(stopper.wakeup_fd, selectors.EVENT_READ)
+    try:
+        while proc.poll() is None:
+            if stopper.received_signal is not None:
+                stop_scrcpy_child(proc)
+                return 128 + stopper.received_signal
+            selector.select(timeout=0.2)
+    finally:
+        selector.close()
+    return proc.returncode if proc.returncode is not None else 0
+
+
+def run_dex_with_fallback(
+    cfg: dict[str, Any],
+    serial: str,
+    stopper: SignalStopper,
+) -> int:
+    """Launch DeX mode and fall back to mirror if the virtual display fails to start."""
+    dex_cmd = build_scrcpy_cmd(cfg, serial)
+    start = time.monotonic()
+    saw_new_display = False
+
+    proc = subprocess.Popen(
+        dex_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert proc.stdout is not None
+    out_fd = proc.stdout.fileno()
+    os.set_blocking(out_fd, False)
+
+    selector = selectors.DefaultSelector()
+    selector.register(out_fd, selectors.EVENT_READ, data="out")
+    selector.register(stopper.wakeup_fd, selectors.EVENT_READ, data="sig")
+
+    buf = ""
+    try:
+        while True:
+            if stopper.received_signal is not None:
+                stop_scrcpy_child(proc)
+                return 128 + stopper.received_signal
+
+            events = selector.select(timeout=0.2)
+            eof = False
+            for key, _ in events:
+                if key.data == "sig":
+                    stop_scrcpy_child(proc)
+                    assert stopper.received_signal is not None
+                    return 128 + stopper.received_signal
+                try:
+                    chunk = os.read(out_fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    eof = True
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                buf += text
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if "New display:" in line:
+                        saw_new_display = True
+            if eof:
+                if "New display:" in buf:
+                    saw_new_display = True
+                break
+            if proc.poll() is not None and not events:
+                break
+    finally:
+        selector.close()
+        proc.stdout.close()
+
+    returncode = proc.wait()
+    elapsed = time.monotonic() - start
+
+    if _was_externally_stopped(returncode, stopper):
+        if stopper.received_signal is not None:
+            return 128 + stopper.received_signal
+        return returncode
+
+    dex_failed = (not saw_new_display) or (returncode != 0 and elapsed < DEX_FAIL_WINDOW_SECS)
+    if dex_failed:
+        print("dextro: DeX did not start, falling back to mirror", file=sys.stderr, flush=True)
+        mirror_cfg = dict(cfg, mode="mirror")
+        return run_mirror(build_scrcpy_cmd(mirror_cfg, serial), stopper)
+
+    return returncode
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="dextro",
+        description="Run Samsung DeX or screen mirroring on my Linux monitor via scrcpy.",
+    )
+    parser.add_argument("--mode", choices=VALID_MODES, help="Override config mode.")
+    parser.add_argument("--transport", choices=VALID_TRANSPORTS, help="Override config transport.")
+    parser.add_argument(
+        "--quality",
+        choices=tuple(QUALITY_PROFILES.keys()),
+        help="Override config quality profile.",
+    )
+    parser.add_argument(
+        "--print-cmd",
+        action="store_true",
+        help="Print the shell-quoted scrcpy command line and exit without launching.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Print a one-line status for the connected phone and exit without launching.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    cfg = load_config()
+    if args.mode is not None:
+        cfg["mode"] = args.mode
+    if args.transport is not None:
+        cfg["transport"] = args.transport
+    if args.quality is not None:
+        cfg["quality"] = args.quality
+    validate_config(cfg)
+
+    adb = find_tool("adb", "/usr/sbin/adb")
+
+    if args.status:
+        print(format_status(cfg, adb, transport_explicit=args.transport is not None))
+        return 0
+
+    if args.print_cmd:
+        serial = resolve_device_passive(cfg, adb)
+        print(shlex.join(build_scrcpy_cmd(cfg, serial)))
+        return 0
+
+    check_scrcpy_installed()
+    if not adb:
+        print("dextro: adb not found on PATH or at /usr/sbin/adb", file=sys.stderr)
+        sys.exit(2)
+
+    ensure_wayland_env()
+    serial = resolve_device(cfg, adb)
+
+    stopper = SignalStopper()
+    stopper.install()
+    try:
+        if cfg["mode"] == "dex":
+            return run_dex_with_fallback(cfg, serial, stopper)
+        return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
+    finally:
+        stopper.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

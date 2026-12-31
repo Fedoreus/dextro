@@ -1,0 +1,21 @@
+# User service that watches ADB for my Galaxy S25 Ultra and pops the Dextro dialog.
+#
+# Environment needed by this service:
+#   - WAYLAND_DISPLAY (e.g. wayland-0; bin/dextro-watch falls back to wayland-0 if unset)
+#   - PATH containing /usr/sbin so adb, flatpak and zenity can be resolved
+#
+# Import my desktop session environment into the user manager before enabling:
+#   systemctl --user import-environment WAYLAND_DISPLAY PATH
+
+[Unit]
+Description=Dextro ADB device watcher and plug-in dialog
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dextro-watch
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""Tests for bin/dextro and bin/dextro-watch.
+
+Nothing here touches the real phone, the real scrcpy or a real dialog: every
+test copies the scripts into a throw-away tree and puts stub `adb`, `flatpak`
+and `zenity` programs first on PATH. Run with:
+
+    python3 -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+ADB_STUB = r'''#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+cfg = json.load(open(os.environ["FAKE_CFG"]))
+log = os.environ["FAKE_LOG"]
+
+def note(kind, **kw):
+    with open(log, "a") as fh:
+        fh.write(json.dumps(dict(kind=kind, **kw)) + "\n")
+
+def bump(name):
+    p = os.path.join(os.environ["FAKE_DIR"], name)
+    n = int(open(p).read()) if os.path.exists(p) else 0
+    open(p, "w").write(str(n + 1))
+    return n
+
+def out(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+if args[:1] == ["track-devices"]:
+    for step in cfg.get("track", []):
+        if step[0] == "sleep":
+            time.sleep(step[1])
+        elif step[0] in ("frame", "frame_split"):
+            payload = "".join(f"{s}\tdevice\n" for s in step[1]).encode()
+            header = b"%04x" % len(payload)
+            if step[0] == "frame_split":
+                out(header[:2]); time.sleep(0.2); out(header[2:])
+                time.sleep(0.2); out(payload[:3]); time.sleep(0.2); out(payload[3:])
+            else:
+                out(header + payload)
+    sys.exit(0)
+elif args[:2] == ["devices", "-l"]:
+    print("List of devices attached")
+    for row in cfg.get("devices", []):
+        serial, state = row[0], row[1]
+        extra = row[2] if len(row) > 2 else "product:x model:y"
+        print(f"{serial}\t{state}\t{extra}")
+elif args[:2] == ["mdns", "services"]:
+    print("List of discovered mdns services")
+    for line in cfg.get("mdns", []):
+        print(line)
+elif args[:1] == ["connect"]:
+    print("failed to connect to " + args[1])
+elif "getprop" in args:
+    n = bump("getprop")
+    if n < cfg.get("getprop_fail_first", 0):
+        sys.exit(1)
+    print(cfg.get("serialno", "PHONE1"))
+'''
+
+FLATPAK_STUB = r'''#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+cfg = json.load(open(os.environ["FAKE_CFG"]))
+log = os.environ["FAKE_LOG"]
+with open(log, "a") as fh:
+    fh.write(json.dumps({"kind": "flatpak", "argv": args}) + "\n")
+if args[:1] == ["run"]:
+    p = os.path.join(os.environ["FAKE_DIR"], "runs")
+    n = int(open(p).read()) if os.path.exists(p) else 0
+    open(p, "w").write(str(n + 1))
+    scen = cfg["scrcpy"]
+    step = scen[min(n, len(scen) - 1)]
+    sys.stdout.write(step.get("out", ""))
+    sys.stdout.flush()
+    time.sleep(step.get("sleep", 0))
+    sys.exit(step.get("rc", 0))
+'''
+
+ZENITY_STUB = r'''#!/usr/bin/env python3
+import json, os, signal, sys, time
+cfg = json.load(open(os.environ["FAKE_CFG"]))
+with open(os.environ["FAKE_LOG"], "a") as fh:
+    fh.write(json.dumps({"kind": "zenity", "argv": sys.argv[1:]}) + "\n")
+time.sleep(cfg.get("zenity_delay", 0))
+mode = cfg.get("zenity", "cancel")
+if mode == "kill":
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "cancel":
+    sys.exit(1)
+print(mode)
+'''
+
+DEXTRO_STUB = r'''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_LOG"], "a") as fh:
+    fh.write(json.dumps({"kind": "dextro", "argv": sys.argv[1:]}) + "\n")
+'''
+
+RUNNER = r'''
+import importlib.machinery, importlib.util, sys
+path, window = sys.argv[1], float(sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("dextro_mod", path)
+spec = importlib.util.spec_from_loader("dextro_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+mod.DEX_FAIL_WINDOW_SECS = window
+sys.exit(mod.main(sys.argv[3:]))
+'''
+
+
+def write_exec(path: Path, text: str) -> None:
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+class Sandbox:
+    """A throw-away repo tree plus stub tools on PATH."""
+
+    def __init__(self, cfg: dict | None = None) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="dextro-test-"))
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.stubs = self.dir / "stubs"
+        self.stubs.mkdir()
+        shutil.copy(REPO / "bin" / "dextro", self.bin / "dextro")
+        shutil.copy(REPO / "bin" / "dextro-watch", self.bin / "dextro-watch")
+        write_exec(self.stubs / "adb", ADB_STUB)
+        write_exec(self.stubs / "flatpak", FLATPAK_STUB)
+        write_exec(self.stubs / "zenity", ZENITY_STUB)
+        self.log = self.dir / "events.log"
+        self.log.touch()
+        self.cfg_path = self.dir / "fake.json"
+        self.set_cfg(cfg or {})
+        self.sys_usb = self.dir / "sys_usb"
+        self.sys_usb.mkdir()
+        self.env = dict(
+            os.environ,
+            PATH=f"{self.stubs}:{os.environ['PATH']}",
+            FAKE_CFG=str(self.cfg_path),
+            FAKE_LOG=str(self.log),
+            FAKE_DIR=str(self.dir),
+            DEXTRO_SYS_USB_DEVICES=str(self.sys_usb),
+            WAYLAND_DISPLAY="wayland-fake",
+        )
+
+    def set_usb_speed(self, port: str, speed: str) -> None:
+        port_dir = self.sys_usb / port
+        port_dir.mkdir(parents=True, exist_ok=True)
+        (port_dir / "speed").write_text(f"{speed}\n")
+
+    def set_cfg(self, cfg: dict) -> None:
+        self.cfg_path.write_text(json.dumps(cfg))
+
+    def stub_dextro(self) -> None:
+        write_exec(self.bin / "dextro", DEXTRO_STUB)
+
+    def write(self, name: str, content: str | bytes) -> None:
+        mode = "wb" if isinstance(content, bytes) else "w"
+        with open(self.dir / name, mode) as fh:
+            fh.write(content)
+
+    def events(self, kind: str) -> list[dict]:
+        rows = [json.loads(x) for x in self.log.read_text().splitlines() if x]
+        return [r for r in rows if r["kind"] == kind]
+
+    def scrcpy_runs(self) -> list[list[str]]:
+        return [e["argv"][1:] for e in self.events("flatpak") if e["argv"][:1] == ["run"]]
+
+    def dextro(self, *args: str, window: float | None = None, timeout: float = 30):
+        if window is None:
+            cmd = [sys.executable, str(self.bin / "dextro"), *args]
+        else:
+            cmd = [sys.executable, "-c", RUNNER, str(self.bin / "dextro"), str(window), *args]
+        return subprocess.run(
+            cmd, env=self.env, capture_output=True, text=True, timeout=timeout, cwd=self.dir
+        )
+
+    def watch(self, *args: str, timeout: float = 30):
+        return subprocess.run(
+            [sys.executable, str(self.bin / "dextro-watch"), *args],
+            env=self.env, capture_output=True, text=True, timeout=timeout, cwd=self.dir,
+        )
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class SandboxCase(unittest.TestCase):
+    def sandbox(self, cfg: dict | None = None) -> Sandbox:
+        sb = Sandbox(cfg)
+        self.addCleanup(sb.cleanup)
+        return sb
+
+
+DEX_OK = "INFO: New display: 1440x900/240\n"
+
+
+class ArgvTests(SandboxCase):
+    def test_flags_for_scrcpy_5_2(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        res = sb.dextro("--print-cmd")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = shlex.split(res.stdout)
+        self.assertEqual(argv[:3], ["flatpak", "run", "com.genymobile.scrcpy"])
+        for flag in (
+            "--video-codec=h265",
+            "--video-bit-rate=80M",
+            "--max-fps=60",
+            "--no-audio",
+            "--new-display=1440x900/240",
+        ):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[-2:], ["-s", "R5GX4K1AB2CD"])
+        self.assertFalse([a for a in argv if a.startswith("--video-bitrate")])
+
+    def test_mirror_has_no_new_display(self) -> None:
+        sb = self.sandbox()
+        argv = shlex.split(sb.dextro("--print-cmd", "--mode", "mirror").stdout)
+        self.assertFalse([a for a in argv if a.startswith("--new-display")])
+
+    def test_no_shell_true_anywhere(self) -> None:
+        for name in ("dextro", "dextro-watch"):
+            text = (REPO / "bin" / name).read_text()
+            self.assertNotIn("shell=True", text, name)
+            self.assertNotIn("os.system", text, name)
+
+    def test_host_is_one_argv_element(self) -> None:
+        sb = self.sandbox()
+        sb.write("dextro.local.toml", '[wifi]\nhost = "x; touch pwned"\n')
+        res = sb.dextro("--print-cmd", "--transport", "wifi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = shlex.split(res.stdout)
+        self.assertEqual(argv[-2:], ["-s", "x; touch pwned:5556"])
+        self.assertFalse((sb.dir / "pwned").exists())
+
+    def test_wifi_mdns_name_serial_is_found(self) -> None:
+        name = "adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp"
+        sb = self.sandbox({"devices": [[name, "device"]]})
+        res = sb.dextro("--print-cmd", "--transport", "wifi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(shlex.split(res.stdout)[-2:], ["-s", name])
+
+
+class ConfigTests(SandboxCase):
+    def run_with(self, toml: str | bytes, local: bool = False):
+        sb = self.sandbox()
+        sb.write("dextro.local.toml" if local else "dextro.toml", toml)
+        return sb, sb.dextro("--print-cmd")
+
+    def assert_exit2(self, toml: str | bytes, *needles: str, local: bool = False) -> None:
+        _, res = self.run_with(toml, local)
+        self.assertEqual(res.returncode, 2, (toml, res.stdout, res.stderr))
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertTrue(res.stderr.startswith("dextro:"), res.stderr)
+        for needle in needles:
+            self.assertIn(needle, res.stderr)
+
+    def test_missing_files_use_defaults(self) -> None:
+        sb = self.sandbox()
+        res = sb.dextro("--print-cmd")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--video-bit-rate=80M", res.stdout)
+
+    def test_local_overrides_base(self) -> None:
+        sb = self.sandbox()
+        sb.write("dextro.toml", 'quality = "balanced"\n[display]\nwidth = 1000\n')
+        sb.write("dextro.local.toml", 'quality = "fast"\n')
+        res = sb.dextro("--print-cmd")
+        self.assertIn("--video-bit-rate=16M", res.stdout)
+        self.assertIn("--new-display=1000x900/240", res.stdout)
+
+    def test_bad_toml(self) -> None:
+        self.assert_exit2("mode = [", "dextro.toml")
+        self.assert_exit2("mode = [", "dextro.local.toml", local=True)
+
+    def test_invalid_utf8(self) -> None:
+        self.assert_exit2(b'mode = "\xff\xfe"\n', "dextro.toml")
+
+    def test_unknown_keys(self) -> None:
+        self.assert_exit2('colour = "red"\n', "colour", "dextro.toml")
+        self.assert_exit2('[display]\nrefresh = 60\n', "refresh")
+        self.assert_exit2('[wifi]\nip = "1.2.3.4"\n', "ip", "dextro.local.toml", local=True)
+        self.assert_exit2('[dialog]\nremember = true\n', "remember", "dextro.local.toml", local=True)
+        self.assert_exit2('[video]\nfps = 60\n', "video")
+
+    def test_dialog_section_valid(self) -> None:
+        sb, res = self.run_with('[dialog]\nskip = true\nlast = "mirror"\n', local=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_wrong_types(self) -> None:
+        for toml in (
+            "mode = 5\n",
+            'mode = "tv"\n',
+            'transport = "bluetooth"\n',
+            'quality = "ultra"\n',
+            'audio = "yes"\n',
+            'display = "big"\n',
+            '[display]\nwidth = "1440"\n',
+            "[display]\ndpi = 0\n",
+            "[display]\nwidth = 1440.5\n",
+            "[display]\nheight = true\n",
+            'wifi = "x"\n',
+            "[wifi]\nadb_port = 70000\n",
+            '[wifi]\nadb_port = "5555"\n',
+            "[wifi]\nhost = 12\n",
+            '[wifi]\nhost = "  "\n',
+            'dialog = "skip"\n',
+            '[dialog]\nskip = "yes"\n',
+            '[dialog]\nlast = "cast"\n',
+        ):
+            with self.subTest(toml=toml):
+                self.assert_exit2(toml)
+
+    def test_bad_cli_value(self) -> None:
+        res = self.sandbox().dextro("--mode", "tv")
+        self.assertEqual(res.returncode, 2)
+
+
+class FallbackTests(SandboxCase):
+    def sb(self, scrcpy: list[dict]) -> Sandbox:
+        return self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "scrcpy": scrcpy})
+
+    def test_fails_before_new_display(self) -> None:
+        sb = self.sb([{"out": "ERROR: boom\n", "rc": 1}, {"out": "mirror up\n", "rc": 0}])
+        res = sb.dextro()
+        runs = sb.scrcpy_runs()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(any(a.startswith("--new-display") for a in runs[0]))
+        self.assertFalse(any(a.startswith("--new-display") for a in runs[1]))
+        self.assertIn("falling back to mirror", res.stderr)
+
+    def test_fallback_mirror_failure_is_reported(self) -> None:
+        sb = self.sb([{"rc": 1}, {"rc": 4}])
+        self.assertEqual(sb.dextro().returncode, 4)
+        self.assertEqual(len(sb.scrcpy_runs()), 2)
+
+    def test_nonzero_exit_within_window(self) -> None:
+        sb = self.sb([{"out": DEX_OK, "rc": 1}, {"rc": 0}])
+        res = sb.dextro()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.scrcpy_runs()), 2)
+
+    def test_clean_exit_after_window_close_is_not_a_failure(self) -> None:
+        sb = self.sb([{"out": DEX_OK, "sleep": 0.5, "rc": 0}])
+        res = sb.dextro()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+        self.assertNotIn("falling back", res.stderr)
+
+    def test_new_display_split_across_reads_is_seen(self) -> None:
+        # The marker is split by a 0.4 s pause in the stub's stdout.
+        sb = self.sb([{"out": "INFO: New dis", "sleep": 0, "rc": 0}])
+        script = sb.stubs / "flatpak"
+        text = script.read_text().replace(
+            'sys.stdout.write(step.get("out", ""))\n    sys.stdout.flush()',
+            'sys.stdout.write(step.get("out", "")); sys.stdout.flush(); time.sleep(0.4); '
+            'sys.stdout.write("play: 1440x900/240\\n"); sys.stdout.flush()',
+        )
+        script.write_text(text)
+        res = sb.dextro()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+
+    def test_late_failure_after_window_is_returned_not_retried(self) -> None:
+        sb = self.sb([{"out": DEX_OK, "sleep": 1.6, "rc": 1}, {"rc": 0}])
+        res = sb.dextro(window=1.0)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+
+    def test_sigterm_stops_scrcpy_without_fallback(self) -> None:
+        sb = self.sb([{"out": DEX_OK, "sleep": 30, "rc": 0}])
+        proc = subprocess.Popen(
+            [sys.executable, str(sb.bin / "dextro")],
+            env=sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=sb.dir,
+        )
+        deadline = time.monotonic() + 10
+        while not sb.scrcpy_runs() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+        self.assertTrue([e for e in sb.events("flatpak") if e["argv"][:1] == ["kill"]])
+
+    def test_mirror_mode_never_falls_back(self) -> None:
+        sb = self.sb([{"rc": 3}])
+        res = sb.dextro("--mode", "mirror")
+        self.assertEqual(res.returncode, 3)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+
+
+class WifiResolveTests(SandboxCase):
+    def test_mdns_name_serial_is_used_and_not_saved_as_host(self) -> None:
+        name = "adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp"
+        sb = self.sandbox({"devices": [[name, "device"]], "scrcpy": [{"rc": 0}]})
+        res = sb.dextro("--transport", "wifi", "--mode", "mirror")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sb.scrcpy_runs()[0][-2:], ["-s", name])
+        local = sb.dir / "dextro.local.toml"
+        self.assertFalse(local.exists(), "an mDNS name must not be saved as wifi.host")
+
+
+class StatusTests(SandboxCase):
+    def test_usb_status_reads_sysfs_speed_and_skips_scrcpy(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "device", "usb:1-4 product:pa3qxxx model:SM_S938B device:pa3q"],
+                ]
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex",
+        )
+        self.assertEqual(sb.events("flatpak"), [])
+
+    def test_usb_status_reflects_cli_overrides_and_usb3_speed(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "device", "usb:2-1 product:pa3qxxx model:SM_S938B"],
+                ]
+            }
+        )
+        sb.set_usb_speed("2-1", "5000")
+        res = sb.dextro("--status", "--quality", "fast", "--mode", "mirror")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=5000 quality=fast mode=mirror",
+        )
+        self.assertEqual(sb.events("flatpak"), [])
+
+    def test_wifi_status_without_usb_speed(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["192.168.1.50:5555", "device", "product:pa3qxxx model:SM_S938B"],
+                ]
+            }
+        )
+        res = sb.dextro("--status", "--transport", "wifi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex",
+        )
+        self.assertEqual(sb.events("flatpak"), [])
+
+    def test_no_device_status_exits_zero(self) -> None:
+        sb = self.sandbox({"devices": []})
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none usb - quality=sharp mode=dex",
+        )
+        self.assertEqual(sb.events("flatpak"), [])
+
+
+class WatchTests(SandboxCase):
+    def events_of(self, sb: Sandbox, kind: str, wait: float = 0.0) -> list[dict]:
+        deadline = time.monotonic() + wait
+        while True:
+            rows = sb.events(kind)
+            if rows or time.monotonic() >= deadline:
+                return rows
+            time.sleep(0.1)
+
+    def test_once_with_split_frame(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame_split", ["R5GX4K1AB2CD"]], ["sleep", 5]],
+                "zenity": "DeX desktop on this screen",
+            }
+        )
+        sb.stub_dextro()
+        start = time.monotonic()
+        res = sb.watch("--once", timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertLess(time.monotonic() - start, 4, "--once must not wait for adb to end")
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1)
+        argv = zen[0]["argv"]
+        self.assertIn("--width=460", argv)
+        self.assertIn("--height=300", argv)
+        self.assertIn("--ok-label=Start", argv)
+        self.assertIn("--cancel-label=Dismiss", argv)
+        self.assertIn("Galaxy S25 Ultra connected (USB)", argv)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "dex"])
+
+    def test_once_without_device_returns(self) -> None:
+        sb = self.sandbox({"track": [["frame", []], ["sleep", 5]]})
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sb.events("zenity"), [])
+
+    def test_wifi_serial_launches_with_wifi_transport(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["192.168.1.50:5555"]]],
+                "zenity": "Mirror phone screen",
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Galaxy S25 Ultra connected (Wi-Fi)", sb.events("zenity")[0]["argv"])
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "wifi"])
+
+    def test_dialog_skip_runs_last_choice_without_zenity(self) -> None:
+        sb = self.sandbox({"track": [["frame", ["R5GX4K1AB2CD"]]]})
+        sb.write("dextro.local.toml", '[dialog]\nskip = true\nlast = "mirror"\n')
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sb.events("zenity"), [])
+        self.assertIn("dialog skipped", res.stderr)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror"])
+
+    def test_dialog_skip_charge_does_not_launch_dextro(self) -> None:
+        sb = self.sandbox({"track": [["frame", ["R5GX4K1AB2CD"]]]})
+        sb.write("dextro.local.toml", '[dialog]\nskip = true\nlast = "charge"\n')
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sb.events("zenity"), [])
+        self.assertEqual(sb.events("dextro"), [])
+        self.assertIn("Charge & transfer only", res.stdout)
+
+    def test_always_last_choice_persists_skip_and_preserves_wifi(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": "[ ] always do the last choice",
+            }
+        )
+        sb.write(
+            "dextro.local.toml",
+            '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n\n[dialog]\nskip = false\nlast = "mirror"\n',
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror"])
+        saved = (sb.dir / "dextro.local.toml").read_text()
+        self.assertIn("skip = true", saved)
+        self.assertIn('last = "mirror"', saved)
+        self.assertIn('host = "192.168.1.50"', saved)
+
+    def test_debounce_short_replug(self) -> None:
+        sb = self.sandbox(
+            {"track": [["frame", ["S1"]], ["sleep", 0.3], ["frame", []], ["sleep", 0.3],
+                       ["frame", ["S1"]], ["sleep", 1]]}
+        )
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+        self.assertIn("debounced", res.stderr)
+
+    def test_replug_after_debounce_prompts_again(self) -> None:
+        sb = self.sandbox(
+            {"track": [["frame", ["S1"]], ["sleep", 0.5], ["frame", []], ["sleep", 3.5],
+                       ["frame", ["S1"]], ["sleep", 1]]}
+        )
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 2, res.stderr)
+
+    def test_killed_zenity_does_not_block_next_dialog(self) -> None:
+        sb = self.sandbox(
+            {"zenity": "kill",
+             "track": [["frame", ["S1"]], ["sleep", 1], ["frame", []], ["sleep", 4],
+                       ["frame", ["S1"]], ["sleep", 1]]}
+        )
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 2, res.stderr)
+        self.assertNotIn("already open", res.stderr)
+
+    def test_two_serials_of_one_phone_give_one_dialog(self) -> None:
+        sb = self.sandbox({"track": [["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]})
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+
+    def test_second_serial_after_dialog_closed_is_same_phone(self) -> None:
+        sb = self.sandbox(
+            {"track": [["frame", ["192.168.1.50:5555"]], ["sleep", 4],
+                       ["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
+        )
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+
+    def test_failed_getprop_is_not_cached(self) -> None:
+        sb = self.sandbox(
+            {"getprop_fail_first": 1,
+             "track": [["frame", ["192.168.1.50:5555"]], ["sleep", 4],
+                       ["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
+        )
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+
+    def test_launched_dextro_is_reaped(self) -> None:
+        sb = self.sandbox(
+            {"track": [["frame", ["S1"]], ["sleep", 4]], "zenity": "DeX desktop on this screen"}
+        )
+        sb.stub_dextro()
+        proc = subprocess.Popen(
+            [sys.executable, str(sb.bin / "dextro-watch")],
+            env=sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=sb.dir,
+        )
+        try:
+            self.assertTrue(self.events_of(sb, "dextro", wait=5))
+            time.sleep(1.5)
+            ps = subprocess.run(
+                ["ps", "-o", "stat=", "--ppid", str(proc.pid)], capture_output=True, text=True
+            )
+            self.assertNotIn("Z", ps.stdout, "finished dextro child left as a zombie")
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+
+    def test_sigterm_stops_watcher(self) -> None:
+        sb = self.sandbox({"track": [["sleep", 30]]})
+        proc = subprocess.Popen(
+            [sys.executable, str(sb.bin / "dextro-watch")],
+            env=sb.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=sb.dir,
+        )
+        time.sleep(1)
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+
+
+class UnitTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze missing")
+    def test_unit_verifies(self) -> None:
+        # Point ExecStart at a stub that exists, so the check does not depend on an install.
+        unit_text = (REPO / "systemd" / "dextro-watch.service").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "dextro-watch"
+            stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o755)
+            lines = []
+            for line in unit_text.splitlines():
+                if line.startswith("ExecStart="):
+                    line = f"ExecStart={stub}"
+                lines.append(line)
+            unit = Path(tmp) / "dextro-watch.service"
+            unit.write_text("\n".join(lines) + "\n")
+            res = subprocess.run(
+                ["systemd-analyze", "--user", "verify", str(unit)],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr.strip(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

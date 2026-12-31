@@ -1,0 +1,16 @@
+# Dextro settings. I keep this file short on purpose: three choices,
+# everything else the wrapper derives (see docs/decisions.md, ADR-005).
+
+mode = "dex"          # "dex" | "mirror"
+transport = "usb"     # "usb" | "wifi"
+quality = "sharp"     # "fast" | "balanced" | "sharp"
+audio = false         # false keeps sound on the phone
+
+[display]             # used by mode = "dex"
+width = 1440
+height = 900
+dpi = 240
+
+[wifi]                # used by transport = "wifi"
+# The phone's IP is written to dextro.local.toml on the first successful connect.
+adb_port = 5556

@@ -1,0 +1,11 @@
+# Local, machine-specific settings
+dextro.local.toml
+
+# Runtime output and build artifacts
+*.log
+captures/
+dist/
+
+# Python leftovers (helpers only)
+__pycache__/
+*.pyc

@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""ADB device watcher that opens my Dextro plug-in dialog via zenity."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+from typing import Any, BinaryIO, Iterator
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+DEXTRO_BIN = SCRIPT_DIR / "dextro"
+if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
+    CONFIG_DIR = REPO_ROOT
+elif REPO_ROOT == Path.home() / ".local":
+    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
+else:
+    CONFIG_DIR = REPO_ROOT
+CONFIG_PATH = CONFIG_DIR / "dextro.toml"
+LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
+DEBOUNCE_SECS = 3.0
+
+ACTION_DEX = "DeX desktop on this screen"
+ACTION_MIRROR = "Mirror phone screen"
+ACTION_CHARGE = "Charge & transfer only"
+ACTION_ALWAYS = "[ ] always do the last choice"
+
+VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
+
+CHOICE_TO_ACTION: dict[str, str] = {
+    ACTION_DEX: "dex",
+    ACTION_MIRROR: "mirror",
+    ACTION_CHARGE: "charge",
+}
+
+
+def log(message: str) -> None:
+    """Write one timestamped event line to stderr."""
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{stamp} dextro-watch: {message}", file=sys.stderr, flush=True)
+
+
+def find_tool(name: str, fallback: str | None = None) -> str | None:
+    """Locate an executable on PATH, with an optional fixed fallback path."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if fallback and os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+        return fallback
+    return None
+
+
+def ensure_wayland_env() -> None:
+    """Export WAYLAND_DISPLAY if unset so zenity opens on my Wayland session."""
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+
+
+def read_exact(stream: BinaryIO, count: int) -> bytes | None:
+    """Read exactly count bytes from a binary stream, or return None on EOF."""
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def iter_device_snapshots(stream: BinaryIO) -> Iterator[dict[str, str]]:
+    """Yield serial -> state maps from `adb track-devices` length-prefixed frames."""
+    while True:
+        header = read_exact(stream, 4)
+        if header is None:
+            return
+        try:
+            length = int(header.decode("ascii"), 16)
+        except ValueError:
+            log(f"unexpected header from adb track-devices: {header!r}")
+            return
+
+        if length == 0:
+            yield {}
+            continue
+
+        payload = read_exact(stream, length)
+        if payload is None:
+            return
+
+        devices: dict[str, str] = {}
+        for line in payload.decode("utf-8", errors="replace").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                devices[parts[0]] = parts[1]
+        yield devices
+
+
+def is_wifi_serial(serial: str) -> bool:
+    """True when the ADB serial identifies a Wi-Fi or mDNS TLS endpoint."""
+    return ":" in serial or serial.endswith("._tcp")
+
+
+def transport_label(serial: str) -> str:
+    """Cheaply identify the transport from the ADB serial."""
+    return "Wi-Fi" if is_wifi_serial(serial) else "USB"
+
+
+def load_dialog_prefs() -> tuple[bool, str]:
+    """Read [dialog] skip and last from dextro.toml overlaid with dextro.local.toml."""
+    skip = False
+    last = "dex"
+    for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
+        if not path.exists():
+            continue
+        try:
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, ValueError) as exc:
+            log(f"warning: could not read {path.name}: {exc}")
+            continue
+        dialog = data.get("dialog")
+        if not isinstance(dialog, dict):
+            continue
+        if isinstance(dialog.get("skip"), bool):
+            skip = dialog["skip"]
+        if dialog.get("last") in VALID_DIALOG_ACTIONS:
+            last = dialog["last"]
+    return skip, last
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def save_dialog_prefs(last: str, skip: bool) -> None:
+    """Persist [dialog] skip and last into dextro.local.toml while keeping other sections."""
+    data: dict[str, Any] = {}
+    if LOCAL_CONFIG_PATH.exists():
+        try:
+            with LOCAL_CONFIG_PATH.open("rb") as fh:
+                loaded = tomllib.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+
+    dialog = data.get("dialog")
+    if not isinstance(dialog, dict):
+        dialog = {}
+    dialog["skip"] = skip
+    dialog["last"] = last
+    data["dialog"] = dialog
+
+    lines = ["# Local machine overrides written by Dextro; gitignored."]
+    top_scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
+    tables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
+
+    if top_scalars:
+        lines.append("")
+        for key, value in top_scalars:
+            lines.append(f"{key} = {_format_toml_value(value)}")
+
+    for section, table in tables:
+        lines.append("")
+        lines.append(f"[{section}]")
+        for key, value in table.items():
+            if not isinstance(value, dict):
+                lines.append(f"{key} = {_format_toml_value(value)}")
+
+    try:
+        LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        LOCAL_CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        log(f"warning: could not write {LOCAL_CONFIG_PATH.name}: {exc}")
+
+
+def show_dialog(zenity: str, serial: str = "") -> str | None:
+    """Show the Dextro mode dialog and return the chosen row or None."""
+    text = "Galaxy S25 Ultra connected"
+    if serial:
+        text = f"{text} ({transport_label(serial)})"
+    cmd = [
+        zenity,
+        "--list",
+        "--radiolist",
+        "--width=460",
+        "--height=300",
+        "--title",
+        "Dextro",
+        "--text",
+        text,
+        "--ok-label=Start",
+        "--cancel-label=Dismiss",
+        "--column",
+        "",
+        "--column",
+        "Action",
+        "--hide-header",
+        "--print-column=2",
+        "TRUE",
+        ACTION_DEX,
+        "FALSE",
+        ACTION_MIRROR,
+        "FALSE",
+        ACTION_CHARGE,
+        "FALSE",
+        ACTION_ALWAYS,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    choice = res.stdout.strip()
+    return choice or None
+
+
+def dispatch_action(action: str, serial: str) -> None:
+    """Execute a resolved action ('dex', 'mirror', or 'charge') without blocking the watcher."""
+    if action == "charge":
+        print(f"{serial}: {ACTION_CHARGE}", flush=True)
+        log(f"{serial}: action 'charge', no stream started")
+        return
+
+    if action not in ("dex", "mirror"):
+        log(f"{serial}: unrecognized action {action!r}")
+        return
+
+    cmd = [str(DEXTRO_BIN), "--mode", action]
+    if is_wifi_serial(serial):
+        cmd.extend(["--transport", "wifi"])
+    log(f"{serial}: action '{action}', launching {' '.join(cmd)}")
+    try:
+        child = subprocess.Popen(cmd)
+    except OSError as exc:
+        log(f"{serial}: failed to launch dextro: {exc}")
+        return
+
+    def reap() -> None:
+        code = child.wait()
+        log(f"{serial}: dextro exited with code {code}")
+
+    # Wait in a thread so a finished dextro never lingers as a zombie.
+    threading.Thread(target=reap, daemon=True).start()
+
+
+def dispatch_choice(choice: str | None, serial: str) -> None:
+    """Act on the user's dialog selection and update [dialog] preferences."""
+    if choice is None:
+        log(f"{serial}: dialog dismissed")
+        return
+
+    if choice == ACTION_ALWAYS:
+        _, last = load_dialog_prefs()
+        save_dialog_prefs(last=last, skip=True)
+        log(f"{serial}: selected '{ACTION_ALWAYS}', saved [dialog] skip=true last='{last}'")
+        dispatch_action(last, serial)
+        return
+
+    action = CHOICE_TO_ACTION.get(choice)
+    if action is None:
+        log(f"{serial}: unrecognized dialog choice {choice!r}")
+        return
+
+    save_dialog_prefs(last=action, skip=False)
+    dispatch_action(action, serial)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="dextro-watch",
+        description="Watch ADB devices and show my Dextro mode dialog when the phone appears.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process the first ADB snapshot and exit after the dialog closes.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    adb = find_tool("adb", "/usr/sbin/adb")
+    if not adb:
+        log("adb not found on PATH or at /usr/sbin/adb")
+        return 2
+
+    zenity = find_tool("zenity", "/usr/sbin/zenity")
+    if not zenity:
+        log("zenity not found on PATH or at /usr/sbin/zenity")
+        return 2
+
+    ensure_wayland_env()
+
+    proc = subprocess.Popen(
+        [adb, "track-devices"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+
+    stop_requested = False
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        log(f"received signal {signum}, stopping")
+        if proc.poll() is None:
+            proc.terminate()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    lock = threading.Lock()
+    present: set[str] = set()
+    last_seen: dict[str, float] = {}
+    last_prompted: dict[str, float] = {}
+    active_dialogs: set[str] = set()
+    identity_cache: dict[str, str] = {}
+    present_keys: dict[str, str] = {}
+
+    def identity(serial: str) -> str:
+        """One phone shows up under two ADB serials (ip:port and its mDNS name), so I key by the phone's own serial number."""
+        cached = identity_cache.get(serial)
+        if cached is not None:
+            return cached
+        try:
+            out = subprocess.run(
+                [adb, "-s", serial, "shell", "getprop", "ro.serialno"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            value = out.stdout.strip()
+            if out.returncode == 0 and value:
+                identity_cache[serial] = value
+                return value
+        except Exception:
+            pass
+        # The phone is not answering yet. Fall back to the ADB serial for this
+        # event only: caching it would pin the phone to a wrong key for good.
+        return serial
+
+    def prompt_worker(serial: str, key: str) -> None:
+        try:
+            skip, last = load_dialog_prefs()
+            if skip:
+                log(f"{serial}: dialog skipped ([dialog].skip = true), running last choice '{last}'")
+                dispatch_action(last, serial)
+                return
+            choice = show_dialog(zenity, serial)
+            dispatch_choice(choice, serial)
+        finally:
+            with lock:
+                active_dialogs.discard(key)
+
+    log("watching adb track-devices")
+
+    try:
+        for snapshot in iter_device_snapshots(proc.stdout):
+            now = time.monotonic()
+            ready = {serial for serial, state in snapshot.items() if state == "device"}
+
+            # Resolve identities outside the lock: getprop can take seconds.
+            keys = {serial: identity(serial) for serial in sorted(ready)}
+
+            with lock:
+                departed = present - ready
+                for serial in sorted(departed):
+                    key = present_keys.get(serial, serial)
+                    log(f"{serial}: left device state")
+                    if key not in keys.values():
+                        last_seen[key] = now
+
+                arrived = sorted(ready - present)
+                still_present = present & ready
+                present = ready
+                present_keys = keys
+
+                to_prompt: list[tuple[str, str]] = []
+                for serial in arrived:
+                    key = keys[serial]
+                    if any(keys[other] == key for other in still_present):
+                        log(f"{serial}: same phone already present as another serial ({key}), ignoring")
+                        continue
+                    if key in active_dialogs:
+                        log(f"{serial}: dialog already open for {key}, ignoring")
+                        continue
+                    if now - last_seen.get(key, float("-inf")) < DEBOUNCE_SECS:
+                        log(f"{serial}: debounced (seen within {DEBOUNCE_SECS:.0f}s)")
+                        continue
+                    if now - last_prompted.get(key, float("-inf")) < DEBOUNCE_SECS:
+                        log(f"{serial}: debounced (prompted within {DEBOUNCE_SECS:.0f}s)")
+                        continue
+                    active_dialogs.add(key)
+                    last_prompted[key] = now
+                    to_prompt.append((serial, key))
+
+            if args.once:
+                if not to_prompt:
+                    log("no device ready in initial snapshot, exiting (--once)")
+                    return 0
+                serial, key = to_prompt[0]
+                log(f"{serial}: device ready (--once)")
+                prompt_worker(serial, key)
+                return 0
+
+            for serial, key in to_prompt:
+                log(f"{serial}: device ready")
+                thread = threading.Thread(target=prompt_worker, args=(serial, key), daemon=True)
+                thread.start()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    if stop_requested:
+        return 0
+
+    stderr_text = ""
+    if proc.stderr is not None:
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+    log(f"adb track-devices exited (code {proc.returncode}){': ' + stderr_text if stderr_text else ''}")
+    return proc.returncode or 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

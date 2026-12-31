@@ -1,0 +1,16 @@
+Third-party notices for Dextro.
+
+## BeetleBot/LinDEX
+
+- Source: https://github.com/BeetleBot/LinDEX
+- License: MIT
+- What Dextro uses: the approach for starting Samsung DeX on a virtual display
+  over ADB with scrcpy (display size, DPI and launcher invocation). Where code
+  is reused, the original MIT copyright header is kept in the file.
+
+## Genymobile/scrcpy
+
+- Source: https://github.com/Genymobile/scrcpy
+- License: Apache-2.0
+- What Dextro uses: the `scrcpy` binary as a CLI dependency (Flatpak
+  `com.genymobile.scrcpy`). It is not vendored in this repository.

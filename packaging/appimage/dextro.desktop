@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dextro
+Comment=Run Samsung DeX or screen mirroring over scrcpy
+Exec=dextro
+Icon=dextro
+Categories=Utility;
+Terminal=true

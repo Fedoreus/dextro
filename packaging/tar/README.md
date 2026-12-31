@@ -1,0 +1,20 @@
+# Dextro tarball install
+
+Unpack the release archive and run the installer:
+
+```bash
+tar -xzf dextro-<version>.tar.gz
+cd dextro-<version>
+./packaging/tar/install.sh            # installs into ~/.local/bin
+# or: ./packaging/tar/install.sh --prefix /some/dir
+```
+
+The script copies `dextro` and `dextro-watch`, installs and starts the
+`dextro-watch.service` user unit, and sets the Flatpak USB override for
+`com.genymobile.scrcpy`. Check the link with `dextro --status`.
+
+To remove Dextro (keeping `dextro.local.toml`):
+
+```bash
+./packaging/tar/uninstall.sh
+```
