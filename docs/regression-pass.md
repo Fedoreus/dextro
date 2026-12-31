@@ -104,3 +104,12 @@ Physical unplug of the cable remains a manual check to exercise the real sysfs d
 - **Locked phone silent off-display (Scenario 6):** When launched while the phone is locked and dozing, `scrcpy` creates the virtual display in `state OFF` without failing, so `bin/dextro` gives no hint that the user must unlock the phone. A pre-launch or status check against `dumpsys trust` / `deviceLocked` (or a stderr note) would avoid a confusing blank window.
 - **Phone stayed locked across the pass:** Scenarios 2, 3, and 5 (live `--quality fast`) verified virtual display creation (`New display: 1440x900/240`), `scrcpy-server` lifecycle, and setting restoration while `deviceLocked=1`; verifying live unlocked DeX pixels (`SecondaryLauncher` awake on the virtual display) still needs a human unlock.
 - **Human-only checks remaining:** Physical USB unplug (Scenario 1 real sysfs drop), manual unlock after locked launch (Scenario 6), and real pending USB-debugging RSA prompt (Scenario 8).
+
+## Follow-up pass — cable pull simulated, locked-phone warning confirmed
+
+- **Cable pulled mid-session (simulated, real kernel path).** Started `bin/dextro --transport usb --mode dex` (display `id=74` up), then unbound the phone from the USB driver (`echo 1-4 > /sys/bus/usb/drivers/usb/unbind`, root) after 6 s, waited, rebound it.
+  - scrcpy printed `WARN: Device disconnected` then `session is restarted.` and, once the device was bound again and adb re-attached (`usb:1-4 transport_id=9`), came back decoding (`INFO: Video decoding: vaapi`, `Texture (VA-API): 1080x2340`).
+  - No orphan: `flatpak ps | grep scrcpy` empty after cleanup.
+  - Phone settings after the test: `screen_off_timeout=30000`, `stay_on_while_plugged_in=0` — restored.
+- **Locked phone warning (R5) confirmed live.** The same run happened while the phone was locked, and stderr carried `dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX` before `New display: 1440x900/240 (id=74)`.
+- **Unlock check is blocked by the PIN:** `dumpsys power` shows `mWakefulness=Dozing`, `mDreamingLockscreen=true`; `adb shell wm dismiss-keyguard` and `input keyevent 224` do not pass a PIN screen, so the unlocked-pixels check still needs the phone's PIN typed by hand.

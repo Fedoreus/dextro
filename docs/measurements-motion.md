@@ -63,3 +63,16 @@ All 6 runs decoded in hardware (`INFO: Video decoding: vaapi`, `INFO: Texture (V
 ## Recommendation
 
 Switch the default `quality` in `dextro.toml` from `sharp` to **`balanced`** (`h265`, `40M`, `60 fps`): it matches `sharp`'s full ~60 fps ceiling over USB (`59.40` vs `59.05 fps`) at half the peak bitrate and avoids the worst TCP collapse (`7.50` vs `4.35 fps`) if I switch to Wi-Fi without also overriding `quality` (and use `--quality fast` explicitly on 2.4 GHz Wi-Fi).
+
+## Second pass — real animation
+
+Re-checked with Dextro's current native DeX flags (`--new-display=1440x900/240 --stay-awake --screen-off-timeout=600 --vd-desktop-mode --display-ime-policy=hide --no-audio --print-fps`) wrapped in `script(1)` for 12 s per run. I served a continuous 60 Hz HTML5 `<canvas>` animation (full-viewport HSL color sweep, moving diagonal stripes, sweeping vertical bar, and frame counter) over `127.0.0.1:8765` via `adb reverse tcp:8765 tcp:8765` and opened it in Chrome on each new virtual display (`200 OK` logged per run; `dumpsys window displays` confirmed Chrome focused on display `73`). All runs decoded on Intel UHD 620 VA-API (`INFO: Video decoding: vaapi`). The first `usb / balanced` attempt (display `70`) exited after 2 s (`38, 61` fps, 21 skipped) with `WARN: Device disconnected` (exit code `2`), so I ran `usb / balanced` once more (display `73`) for a full 12-sample pass.
+
+| run | samples (`INFO: x fps`) | median | max | WARN / ERROR lines |
+|---|---|---:|---:|---|
+| `usb / fast` (`h265` / `16M` / `30`, id `69`) | `21, 27, 29, 30, 30, 30, 30, 30, 29, 30, 30, 30` (13 skipped) | **30.0** | **30** | 1 WARN (`xdg_toplevel_icon_v1`) / 0 ERROR |
+| `usb / balanced` (`h265` / `40M` / `60`, id `73`) | `43, 60, 60, 60, 60, 60, 60, 58, 55, 60, 61, 60` (17 skipped, second 1 only) | **60.0** | **61** | 1 WARN (`xdg_toplevel_icon_v1`) / 0 ERROR |
+| `usb / sharp` (`h265` / `80M` / `60`, id `71`) | `45, 60, 61, 60, 59, 24, 59, 61, 60, 59, 61, 60` (11 skipped, second 1 only) | **60.0** | **61** | 1 WARN (`xdg_toplevel_icon_v1`) / 0 ERROR |
+| `wifi / sharp` (`h265` / `80M` / `60`, id `72`) | `17, 8, 4, 8, 10, 7, 12, 8, 8, 10, 6, 8` (183 skipped) | **8.0** | **17** | 1 WARN (`xdg_toplevel_icon_v1`) / 0 ERROR |
+
+**Verdict:** Over USB every quality reaches its `--max-fps` cap (`30.0` / `60.0` / `60.0` fps median with `--vd-desktop-mode` enabled), while `wifi / sharp` stalls at `8.0` fps median (183 frames skipped), so `balanced` (`40M` / `60 fps`) is still the right default.
