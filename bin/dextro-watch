@@ -291,11 +291,22 @@ def save_display_prefs(width: int, height: int, dpi: int) -> bool:
     return save_local_updates(display=(width, height, dpi))
 
 
-def show_dialog(zenity: str, serial: str = "") -> str | None:
-    """Show the Dextro mode dialog and return the chosen row or None."""
+def format_dialog_text(serial: str = "", state: str = "device") -> str:
+    """Build short, plain dialog text for the connected phone."""
     text = "Galaxy S25 Ultra connected"
     if serial:
-        text = f"{text} ({transport_label(serial)})"
+        text = f"{text} via {transport_label(serial)}"
+    if state == "unauthorized":
+        text = (
+            f"{text}\n"
+            'Unlock your phone and tap "Allow" to let this computer connect.'
+        )
+    return text
+
+
+def show_dialog(zenity: str, serial: str = "", state: str = "device") -> str | None:
+    """Show the Dextro mode dialog and return the chosen row or None."""
+    text = format_dialog_text(serial, state=state)
     cmd = [
         zenity,
         "--list",
@@ -519,10 +530,11 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     lock = threading.Lock()
-    present: set[str] = set()
+    present_states: dict[str, str] = {}
     last_seen: dict[str, float] = {}
     last_prompted: dict[str, float] = {}
     active_dialogs: set[str] = set()
+    active_serials: set[str] = set()
     identity_cache: dict[str, str] = {}
     present_keys: dict[str, str] = {}
 
@@ -548,73 +560,104 @@ def main(argv: list[str] | None = None) -> int:
         # event only: caching it would pin the phone to a wrong key for good.
         return serial
 
-    def prompt_worker(serial: str, key: str) -> None:
+    def prompt_worker(serial: str, key: str, state: str = "device") -> None:
         try:
             skip, last = load_dialog_prefs()
-            if skip:
+            if skip and state == "device":
                 log(f"{serial}: dialog skipped ([dialog].skip = true), running last choice '{last}'")
                 dispatch_action(last, serial)
                 return
-            choice = show_dialog(zenity, serial)
+            choice = show_dialog(zenity, serial, state=state)
             dispatch_choice(choice, serial, zenity=zenity)
         finally:
             with lock:
                 active_dialogs.discard(key)
+                active_serials.discard(serial)
 
     log("watching adb track-devices")
 
     try:
         for snapshot in iter_device_snapshots(proc.stdout):
             now = time.monotonic()
-            ready = {serial for serial, state in snapshot.items() if state == "device"}
+            watched = {
+                serial: state
+                for serial, state in snapshot.items()
+                if state in ("device", "unauthorized")
+            }
 
-            # Resolve identities outside the lock: getprop can take seconds.
-            keys = {serial: identity(serial) for serial in sorted(ready)}
+            # Resolve identities outside the lock: getprop can take seconds
+            # and cannot run while a device is unauthorized.
+            keys = {
+                serial: (identity(serial) if state == "device" else serial)
+                for serial, state in sorted(watched.items())
+            }
 
             with lock:
-                departed = present - ready
+                departed = set(present_states) - set(watched)
                 for serial in sorted(departed):
                     key = present_keys.get(serial, serial)
-                    log(f"{serial}: left device state")
+                    log(f"{serial}: left {present_states[serial]} state")
                     if key not in keys.values():
                         last_seen[key] = now
 
-                arrived = sorted(ready - present)
-                still_present = present & ready
-                present = ready
+                arrived = sorted(
+                    serial
+                    for serial, state in watched.items()
+                    if serial not in present_states
+                    or (present_states[serial] == "unauthorized" and state == "device")
+                )
+                still_present = {
+                    serial
+                    for serial, state in watched.items()
+                    if serial in present_states and present_states[serial] == state
+                }
+                present_states = watched
                 present_keys = keys
 
-                to_prompt: list[tuple[str, str]] = []
+                to_prompt: list[tuple[str, str, str]] = []
                 for serial in arrived:
+                    state = watched[serial]
                     key = keys[serial]
                     if any(keys[other] == key for other in still_present):
                         log(f"{serial}: same phone already present as another serial ({key}), ignoring")
                         continue
-                    if key in active_dialogs:
+                    if key in active_dialogs or serial in active_serials:
                         log(f"{serial}: dialog already open for {key}, ignoring")
                         continue
                     if now - last_seen.get(key, float("-inf")) < DEBOUNCE_SECS:
                         log(f"{serial}: debounced (seen within {DEBOUNCE_SECS:.0f}s)")
                         continue
-                    if now - last_prompted.get(key, float("-inf")) < DEBOUNCE_SECS:
+                    prev_prompt = max(
+                        last_prompted.get(key, float("-inf")),
+                        last_prompted.get(serial, float("-inf")),
+                    )
+                    if now - prev_prompt < DEBOUNCE_SECS:
                         log(f"{serial}: debounced (prompted within {DEBOUNCE_SECS:.0f}s)")
                         continue
                     active_dialogs.add(key)
+                    active_serials.add(serial)
                     last_prompted[key] = now
-                    to_prompt.append((serial, key))
+                    last_prompted[serial] = now
+                    to_prompt.append((serial, key, state))
 
             if args.once:
                 if not to_prompt:
                     log("no device ready in initial snapshot, exiting (--once)")
                     return 0
-                serial, key = to_prompt[0]
-                log(f"{serial}: device ready (--once)")
-                prompt_worker(serial, key)
+                serial, key, state = to_prompt[0]
+                label = "ready" if state == "device" else state
+                log(f"{serial}: device {label} (--once)")
+                prompt_worker(serial, key, state)
                 return 0
 
-            for serial, key in to_prompt:
-                log(f"{serial}: device ready")
-                thread = threading.Thread(target=prompt_worker, args=(serial, key), daemon=True)
+            for serial, key, state in to_prompt:
+                label = "ready" if state == "device" else state
+                log(f"{serial}: device {label}")
+                thread = threading.Thread(
+                    target=prompt_worker,
+                    args=(serial, key, state),
+                    daemon=True,
+                )
                 thread.start()
     finally:
         if proc.poll() is None:

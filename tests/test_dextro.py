@@ -51,7 +51,13 @@ if args[:1] == ["track-devices"]:
         if step[0] == "sleep":
             time.sleep(step[1])
         elif step[0] in ("frame", "frame_split"):
-            payload = "".join(f"{s}\tdevice\n" for s in step[1]).encode()
+            lines = []
+            for item in step[1]:
+                if isinstance(item, list):
+                    lines.append(f"{item[0]}\t{item[1]}\n")
+                else:
+                    lines.append(f"{item}\tdevice\n")
+            payload = "".join(lines).encode()
             header = b"%04x" % len(payload)
             if step[0] == "frame_split":
                 out(header[:2]); time.sleep(0.2); out(header[2:])
@@ -93,6 +99,22 @@ cfg = json.load(open(os.environ["FAKE_CFG"]))
 log = os.environ["FAKE_LOG"]
 with open(log, "a") as fh:
     fh.write(json.dumps({"kind": "flatpak", "argv": args}) + "\n")
+if args[:2] == ["info", "--show-permissions"]:
+    rc = cfg.get("flatpak_permissions_rc", 0)
+    if rc != 0:
+        sys.exit(rc)
+    perms = cfg.get("flatpak_permissions")
+    if perms is None:
+        perms = (
+            "[Context]\n"
+            "shared=ipc;network;\n"
+            "sockets=fallback-x11;pulseaudio;wayland;\n"
+            "devices=all;\n"
+            "persistent=.android;\n"
+        )
+    sys.stdout.write(perms)
+    sys.stdout.flush()
+    sys.exit(0)
 if args[:1] == ["run"]:
     p = os.path.join(os.environ["FAKE_DIR"], "runs")
     n = int(open(p).read()) if os.path.exists(p) else 0
@@ -183,6 +205,11 @@ class Sandbox:
         port_dir = self.sys_usb / port
         port_dir.mkdir(parents=True, exist_ok=True)
         (port_dir / "speed").write_text(f"{speed}\n")
+
+    def set_usb_vendor(self, port: str, vendor: str) -> None:
+        port_dir = self.sys_usb / port
+        port_dir.mkdir(parents=True, exist_ok=True)
+        (port_dir / "idVendor").write_text(f"{vendor}\n")
 
     def set_cfg(self, cfg: dict) -> None:
         self.cfg_path.write_text(json.dumps(cfg))
@@ -569,7 +596,8 @@ class StatusTests(SandboxCase):
             res.stdout.strip(),
             "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240",
         )
-        self.assertEqual(sb.events("flatpak"), [])
+        self.assertNotIn("hint=", res.stdout)
+        self.assertEqual(sb.scrcpy_runs(), [])
 
     def test_usb_status_reflects_cli_overrides_and_usb3_speed(self) -> None:
         sb = self.sandbox(
@@ -586,7 +614,8 @@ class StatusTests(SandboxCase):
             res.stdout.strip(),
             "dextro: SM_S938B usb R5GX4K1AB2CD speed=5000 quality=fast mode=mirror res=1440x900@240",
         )
-        self.assertEqual(sb.events("flatpak"), [])
+        self.assertNotIn("hint=", res.stdout)
+        self.assertEqual(sb.scrcpy_runs(), [])
 
     def test_wifi_status_without_usb_speed(self) -> None:
         sb = self.sandbox(
@@ -602,17 +631,127 @@ class StatusTests(SandboxCase):
             res.stdout.strip(),
             "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
         )
+        self.assertNotIn("hint=", res.stdout)
         self.assertEqual(sb.events("flatpak"), [])
 
-    def test_no_device_status_exits_zero(self) -> None:
+    def test_no_device_status_exits_zero_with_hint(self) -> None:
         sb = self.sandbox({"devices": []})
         res = sb.dextro("--status")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: none usb - quality=sharp mode=dex res=1440x900@240",
+            "dextro: none usb - quality=sharp mode=dex res=1440x900@240 "
+            "hint=no device: plug the cable, unlock the phone, accept the USB-debugging prompt",
         )
         self.assertEqual(sb.events("flatpak"), [])
+
+    def test_unauthorized_usb_status_emits_hint(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "unauthorized", "usb:1-4 transport_id:1"],
+                ]
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: unauthorized usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240 "
+            "hint=phone has not accepted the USB-debugging prompt (or USB debugging is off)",
+        )
+        self.assertEqual(sb.events("flatpak"), [])
+
+    def test_missing_flatpak_usb_grant_emits_hint(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "device", "usb:1-4 product:pa3qxxx model:SM_S938B"],
+                ],
+                "flatpak_permissions": "[Context]\nshared=ipc;network;\ndevices=dri;\n",
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240 "
+            "hint=run: flatpak override --user --device=all com.genymobile.scrcpy",
+        )
+        self.assertEqual(sb.scrcpy_runs(), [])
+
+    def test_wifi_status_ignores_missing_flatpak_usb_grant(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["192.168.1.50:5555", "device", "product:pa3qxxx model:SM_S938B"],
+                ],
+                "flatpak_permissions": "[Context]\nshared=ipc;network;\ndevices=dri;\n",
+            }
+        )
+        res = sb.dextro("--status", "--transport", "wifi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
+        )
+        self.assertNotIn("hint=", res.stdout)
+        self.assertEqual(sb.events("flatpak"), [])
+
+    def test_samsung_usb_without_adb_emits_hint(self) -> None:
+        sb = self.sandbox({"devices": []})
+        sb.set_usb_vendor("1-4", "04e8")
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none usb - quality=sharp mode=dex res=1440x900@240 "
+            "hint=Samsung USB device present but not in adb: "
+            "unlock the phone, enable USB debugging, or accept the prompt",
+        )
+
+    def test_no_wifi_device_status_emits_wifi_hint(self) -> None:
+        sb = self.sandbox({"devices": []})
+        res = sb.dextro("--status", "--transport", "wifi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none wifi - quality=sharp mode=dex res=1440x900@240 "
+            "hint=no Wi-Fi device: enable Wireless debugging on the phone and pair with adb pair",
+        )
+
+    def test_offline_usb_status_emits_hint(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "offline", "usb:1-4 transport_id:1"],
+                ]
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: offline usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240 "
+            "hint=device is offline: unplug and replug the cable",
+        )
+
+    def test_resolve_device_unauthorized_usb_explains_prompt(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "unauthorized", "usb:1-4 transport_id:1"],
+                ]
+            }
+        )
+        res = sb.dextro("--transport", "usb")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("unauthorized", res.stderr)
+        self.assertIn("Allow", res.stderr)
+        self.assertEqual(sb.scrcpy_runs(), [])
 
     def test_status_reflects_saved_display_and_resolution_override(self) -> None:
         sb = self.sandbox({"devices": []})
@@ -623,21 +762,24 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: none usb - quality=sharp mode=dex res=2400x1080@280",
+            "dextro: none usb - quality=sharp mode=dex res=2400x1080@280 "
+            "hint=no device: plug the cable, unlock the phone, accept the USB-debugging prompt",
         )
 
         res = sb.dextro("--status", "--resolution", "1600x900")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: none usb - quality=sharp mode=dex res=1600x900@280",
+            "dextro: none usb - quality=sharp mode=dex res=1600x900@280 "
+            "hint=no device: plug the cable, unlock the phone, accept the USB-debugging prompt",
         )
 
         res = sb.dextro("--status", "--resolution", "1280x800@240")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: none usb - quality=sharp mode=dex res=1280x800@240",
+            "dextro: none usb - quality=sharp mode=dex res=1280x800@240 "
+            "hint=no device: plug the cable, unlock the phone, accept the USB-debugging prompt",
         )
         self.assertEqual((sb.dir / "dextro.local.toml").read_text(), local_text)
 
@@ -670,7 +812,7 @@ class WatchTests(SandboxCase):
         self.assertIn("--height=300", argv)
         self.assertIn("--ok-label=Start", argv)
         self.assertIn("--cancel-label=Dismiss", argv)
-        self.assertIn("Galaxy S25 Ultra connected (USB)", argv)
+        self.assertIn("Galaxy S25 Ultra connected via USB", argv)
         res_argv = zen[1]["argv"]
         for preset in (
             "1440x900 @ 240",
@@ -701,9 +843,65 @@ class WatchTests(SandboxCase):
         sb.stub_dextro()
         res = sb.watch("--once", timeout=10)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Galaxy S25 Ultra connected (Wi-Fi)", sb.events("zenity")[0]["argv"])
+        self.assertIn("Galaxy S25 Ultra connected via Wi-Fi", sb.events("zenity")[0]["argv"])
         rows = self.events_of(sb, "dextro", wait=3)
         self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "wifi"])
+
+    def test_unauthorized_usb_shows_allow_hint_in_single_dialog(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", [["R5GX4K1AB2CD", "unauthorized"]]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1)
+        argv = zen[0]["argv"]
+        text = argv[argv.index("--text") + 1]
+        self.assertEqual(
+            text,
+            'Galaxy S25 Ultra connected via USB\n'
+            'Unlock your phone and tap "Allow" to let this computer connect.',
+        )
+        self.assertEqual(sb.events("dextro"), [])
+
+    def test_unauthorized_to_device_while_dialog_open_does_not_open_second_modal(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [
+                    ["frame", [["R5GX4K1AB2CD", "unauthorized"]]],
+                    ["sleep", 0.3],
+                    ["frame", ["R5GX4K1AB2CD"]],
+                    ["sleep", 1.5],
+                ],
+                "zenity_delay": 1.0,
+                "zenity": "cancel",
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch(timeout=20)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+        self.assertIn("dialog already open", res.stderr)
+
+    def test_unauthorized_ignores_dialog_skip_and_shows_allow_hint(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", [["R5GX4K1AB2CD", "unauthorized"]]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        sb.write("dextro.local.toml", '[dialog]\nskip = true\nlast = "dex"\n')
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1)
+        argv = zen[0]["argv"]
+        self.assertIn('tap "Allow"', argv[argv.index("--text") + 1])
+        self.assertEqual(sb.events("dextro"), [])
 
     def test_dialog_skip_runs_last_choice_without_zenity(self) -> None:
         sb = self.sandbox({"track": [["frame", ["R5GX4K1AB2CD"]]]})

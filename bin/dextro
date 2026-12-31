@@ -289,6 +289,54 @@ def read_usb_speed(usb_port: str | None) -> str:
     return value or "unknown"
 
 
+def has_samsung_usb_device() -> bool:
+    """Return True if a Samsung USB device (vendor 04e8) is present in sysfs."""
+    sys_usb = Path(os.environ.get("DEXTRO_SYS_USB_DEVICES", "/sys/bus/usb/devices"))
+    try:
+        entries = list(sys_usb.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        vendor_path = entry / "idVendor"
+        try:
+            if vendor_path.read_text(encoding="utf-8").strip().lower() == "04e8":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def has_flatpak_usb_grant(flatpak: str | None) -> bool | None:
+    """Return whether Flatpak scrcpy has effective `devices=all;`, or None if unknown."""
+    if not flatpak:
+        return None
+    try:
+        res = subprocess.run(
+            [flatpak, "info", "--show-permissions", FLATPAK_APP],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+
+    section: str | None = None
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            continue
+        if section in (None, "[Context]") and line.startswith("devices="):
+            values = [tok.strip() for tok in line.split("=", 1)[1].split(";") if tok.strip()]
+            return "all" in values and "!all" not in values
+    return False
+
+
 def format_status(
     cfg: dict[str, Any],
     adb: str | None,
@@ -297,45 +345,105 @@ def format_status(
     """Build the single-line --status report without launching scrcpy."""
     devices = list_adb_devices_detailed(adb) if adb else []
     ready = [(serial, props) for serial, state, props in devices if state == "device"]
+    unauthorized = [(serial, props) for serial, state, props in devices if state == "unauthorized"]
+    offline = [(serial, props) for serial, state, props in devices if state == "offline"]
 
-    def pick(transport: str) -> tuple[str, str, dict[str, str]] | None:
+    def pick(
+        entries: list[tuple[str, dict[str, str]]],
+        transport: str,
+    ) -> tuple[str, str, dict[str, str]] | None:
         if transport == "usb":
-            for serial, props in ready:
+            for serial, props in entries:
                 if is_usb_serial(serial):
                     return ("usb", serial, props)
             return None
         host = cfg["wifi"].get("host")
         if host:
             target = host if ":" in host else f"{host}:{cfg['wifi']['adb_port']}"
-            for serial, props in ready:
+            for serial, props in entries:
                 if serial == target:
                     return ("wifi", serial, props)
-        for serial, props in ready:
+        for serial, props in entries:
             if is_wifi_serial(serial):
                 return ("wifi", serial, props)
         return None
 
     preferred = cfg["transport"]
-    chosen = pick(preferred)
-    if chosen is None and not transport_explicit:
-        other = "wifi" if preferred == "usb" else "usb"
-        chosen = pick(other)
+    other = "wifi" if preferred == "usb" else "usb"
+
+    def pick_preferred(
+        entries: list[tuple[str, dict[str, str]]],
+    ) -> tuple[str, str, dict[str, str]] | None:
+        chosen_entry = pick(entries, preferred)
+        if chosen_entry is None and not transport_explicit:
+            chosen_entry = pick(entries, other)
+        return chosen_entry
 
     display = cfg["display"]
     res_field = f"res={display['width']}x{display['height']}@{display['dpi']}"
 
-    if chosen is None:
-        return f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']} {res_field}"
+    chosen = pick_preferred(ready)
+    if chosen is not None:
+        transport, serial, props = chosen
+        model = props.get("model") or "unknown"
+        parts = ["dextro:", model, transport, serial]
+        if transport == "usb":
+            parts.append(f"speed={read_usb_speed(props.get('usb'))}")
+        parts.append(f"quality={cfg['quality']}")
+        parts.append(f"mode={cfg['mode']}")
+        parts.append(res_field)
+        if transport == "usb":
+            flatpak = find_tool("flatpak", "/usr/sbin/flatpak")
+            if has_flatpak_usb_grant(flatpak) is False:
+                parts.append(f"hint=run: flatpak override --user --device=all {FLATPAK_APP}")
+        return " ".join(parts)
 
-    transport, serial, props = chosen
-    model = props.get("model") or "unknown"
-    parts = ["dextro:", model, transport, serial]
-    if transport == "usb":
-        parts.append(f"speed={read_usb_speed(props.get('usb'))}")
-    parts.append(f"quality={cfg['quality']}")
-    parts.append(f"mode={cfg['mode']}")
-    parts.append(res_field)
-    return " ".join(parts)
+    unauth = pick_preferred(unauthorized)
+    if unauth is not None:
+        transport, serial, props = unauth
+        parts = ["dextro:", "unauthorized", transport, serial]
+        if transport == "usb":
+            parts.append(f"speed={read_usb_speed(props.get('usb'))}")
+        parts.append(f"quality={cfg['quality']}")
+        parts.append(f"mode={cfg['mode']}")
+        parts.append(res_field)
+        parts.append("hint=phone has not accepted the USB-debugging prompt (or USB debugging is off)")
+        return " ".join(parts)
+
+    off = pick_preferred(offline)
+    if off is not None:
+        transport, serial, props = off
+        parts = ["dextro:", "offline", transport, serial]
+        if transport == "usb":
+            parts.append(f"speed={read_usb_speed(props.get('usb'))}")
+        parts.append(f"quality={cfg['quality']}")
+        parts.append(f"mode={cfg['mode']}")
+        parts.append(res_field)
+        if transport == "usb":
+            parts.append("hint=device is offline: unplug and replug the cable")
+        else:
+            parts.append("hint=device is offline: reconnect Wi-Fi ADB or toggle Wireless debugging")
+        return " ".join(parts)
+
+    if not adb:
+        hint = "adb is not installed"
+    elif preferred == "wifi":
+        if cfg["wifi"].get("host"):
+            hint = "no Wi-Fi device: check Wireless debugging on the phone or reconnect saved host"
+        else:
+            hint = "no Wi-Fi device: enable Wireless debugging on the phone and pair with adb pair"
+    elif has_samsung_usb_device():
+        hint = (
+            "Samsung USB device present but not in adb: "
+            "unlock the phone, enable USB debugging, or accept the prompt"
+        )
+    else:
+        hint = "no device: plug the cable, unlock the phone, accept the USB-debugging prompt"
+
+    return (
+        f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']} "
+        f"{res_field} hint={hint}"
+    )
 
 
 def is_usb_serial(serial: str) -> bool:
@@ -459,9 +567,18 @@ def _adb_connect_and_verify(adb: str, serial: str) -> bool:
 def resolve_device(cfg: dict[str, Any], adb: str) -> str:
     """Resolve the target ADB serial for the configured transport; exit 2 if none."""
     if cfg["transport"] == "usb":
-        for serial, state in list_adb_devices(adb):
+        devices = list_adb_devices(adb)
+        for serial, state in devices:
             if state == "device" and is_usb_serial(serial):
                 return serial
+        for serial, state in devices:
+            if state == "unauthorized" and is_usb_serial(serial):
+                print(
+                    f"dextro: USB device {serial} is unauthorized — "
+                    'unlock the phone and tap "Allow" on the USB-debugging prompt',
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         print("no USB device found (adb devices)", file=sys.stderr)
         sys.exit(2)
 
