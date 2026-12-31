@@ -43,7 +43,7 @@ The wrapper owns every `scrcpy` flag:
 
 ## ADR-006 — English, one developer voice
 
-Every file in the repo, code and docs alike, is written in English in the first person singular of the project developer, as a plain personal project. (ADR-006)
+Every file in the repo, code and docs alike, is written in English in the first person singular of the project developer ("I", "my").
 
 ## ADR-007 — DeX is one scrcpy flag, not a second program
 
@@ -79,10 +79,20 @@ The phone link itself is USB 2.0 (480 Mbps) with both cables I own; fine for an 
 
 The current path goes through `adb`, so the phone has to have Developer options → USB debugging on, and the RSA prompt accepted once. Native DeX over a cable does not ask for that because it is DisplayPort-alt-mode / DeX-for-PC, neither of which Linux can be the sink for.
 
-So the "no developer options" case is handled by a second transport I will add: the phone's built-in Wireless DeX broadcast, received by a Miracast sink on the Linux side (the DexOnLinux approach, Miraclecast). Trade-offs: no USB debugging, no cable, but higher latency and a Wi-Fi Direct setup. I keep ADB/USB as the default for latency and offer the wireless path as opt-in.
+So the "no developer options" case needs a different transport. My first note claimed DexOnLinux showed the way; it does not — DexOnLinux still requires ADB and USB debugging, and uses Miraclecast only to make the phone create a DeX display that `scrcpy` then captures. The real no-debug path would be a Miracast/WFD **sink** on the laptop, so the phone casts to it.
+
+`docs/feasibility-cast-sink.md` puts that at verdict (b): plain mirror to a Linux sink is plausible (the Intel 8265 does P2P-GO) but costs several hours, losing Wi-Fi during the cast, H.264-only decode and a weaker input path than scrcpy; wireless DeX to a Linux sink is unproven by any project I could find. ADB/USB therefore stays the default and the no-debug path stays an experiment, not a promise.
 
 ## ADR-012 — Dialog defaults to DeX, remembers `[dialog]` in `dextro.local.toml`, and tarball is the primary package
 
 I updated `bin/dextro-watch` so the plug-in dialog defaults to `DeX desktop on this screen` (instead of charge-only), names the transport (`USB` or `Wi-Fi`) in the prompt text, uses explicit `Start` / `Dismiss` buttons, and adds an `[ ] always do the last choice` row that writes `[dialog] skip = true` and `last = "dex"|"mirror"|"charge"` into `dextro.local.toml`. When `skip = true`, the watcher skips `zenity`, logs one line, and runs the saved choice directly. `bin/dextro` accepts the `[dialog]` section in config validation and adds `--status` for a one-line link report including USB speed from `/sys/bus/usb/devices/<bus>-<port>/speed`.
 
 For distribution, a `tar.gz` archive built from `git archive` with `packaging/tar/install.sh` and `uninstall.sh` is the primary install path: it installs into `~/.local/bin` (or `--prefix`), enables `dextro-watch.service`, and applies the per-user Flatpak USB override. I keep an AppImage recipe only as a skeleton (no `appimagetool` on this machine) and do not ship a Flatpak bundle because nesting `com.genymobile.scrcpy` inside another Flatpak sandbox is not possible without a host escape.
+
+## ADR-013 — Phone behaviour comes from scrcpy-server flags, not from adb settings writes
+
+To keep a DeX session usable on my Galaxy S25 Ultra, I pass `--stay-awake`, `--screen-off-timeout=600`, `--display-ime-policy=hide`, and (when `ro.build.version.sdk >= 37`) `--vd-desktop-mode` to `scrcpy` in DeX mode, and only `--stay-awake` in mirror mode. I do not pass `-S` (`--turn-screen-off`) by default, so the phone screen stays usable for normal apps, and I do not add a config knob for it.
+
+I chose `scrcpy-server` flags over host-side `adb shell settings put` writes because `scrcpy-server` runs on the phone and restores `stay_on_while_plugged_in` and `screen_off_timeout` when the control socket closes — even if I yank the USB cable or kill the host process. Host-side `adb settings put` leaks the modified timeout onto the phone whenever the link drops before cleanup can run. I also do not try to launch Samsung's phone-as-touchpad mode (`TouchpadActivity` is not exported by SystemUI for non-root ADB).
+
+I would revisit this only if an older `scrcpy` release I need to support drops one of these flags, or if I later decide an explicit "turn phone screen off" option is worth expanding the settings surface.

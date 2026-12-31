@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -35,6 +36,18 @@ ACTION_CHARGE = "Charge & transfer only"
 ACTION_ALWAYS = "[ ] always do the last choice"
 
 VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
+
+DEFAULT_DISPLAY = (1440, 900, 240)
+
+RESOLUTION_PRESETS: tuple[tuple[int, int, int, str], ...] = (
+    (1440, 900, 240, "default"),
+    (1920, 1080, 240, ""),
+    (1600, 900, 240, ""),
+    (1280, 800, 240, ""),
+    (2400, 1080, 280, "phone aspect"),
+)
+
+RESOLUTION_CHOICE_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*@\s*(\d+)\b")
 
 CHOICE_TO_ACTION: dict[str, str] = {
     ACTION_DEX: "dex",
@@ -116,6 +129,49 @@ def transport_label(serial: str) -> str:
     return "Wi-Fi" if is_wifi_serial(serial) else "USB"
 
 
+def is_pos_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def format_resolution_label(width: int, height: int, dpi: int) -> str:
+    return f"{width}x{height} @ {dpi}"
+
+
+def parse_resolution_choice(text: str) -> tuple[int, int, int] | None:
+    """Parse a resolution menu selection like '1920x1080 @ 240' into (width, height, dpi)."""
+    match = RESOLUTION_CHOICE_RE.match(text)
+    if not match:
+        return None
+    width, height, dpi = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    if width <= 0 or height <= 0 or dpi <= 0:
+        return None
+    return width, height, dpi
+
+
+def load_display_prefs() -> tuple[int, int, int]:
+    """Read [display] width, height, dpi from dextro.toml overlaid with dextro.local.toml."""
+    width, height, dpi = DEFAULT_DISPLAY
+    for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
+        if not path.exists():
+            continue
+        try:
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, ValueError) as exc:
+            log(f"warning: could not read {path.name}: {exc}")
+            continue
+        display = data.get("display")
+        if not isinstance(display, dict):
+            continue
+        if is_pos_int(display.get("width")):
+            width = display["width"]
+        if is_pos_int(display.get("height")):
+            height = display["height"]
+        if is_pos_int(display.get("dpi")):
+            dpi = display["dpi"]
+    return width, height, dpi
+
+
 def load_dialog_prefs() -> tuple[bool, str]:
     """Read [dialog] skip and last from dextro.toml overlaid with dextro.local.toml."""
     skip = False
@@ -152,25 +208,20 @@ def _format_toml_value(value: Any) -> str:
     raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
 
 
-def save_dialog_prefs(last: str, skip: bool) -> None:
-    """Persist [dialog] skip and last into dextro.local.toml while keeping other sections."""
-    data: dict[str, Any] = {}
-    if LOCAL_CONFIG_PATH.exists():
-        try:
-            with LOCAL_CONFIG_PATH.open("rb") as fh:
-                loaded = tomllib.load(fh)
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            data = {}
+def load_local_config() -> dict[str, Any]:
+    """Load existing dextro.local.toml, or an empty dict if missing or unreadable."""
+    if not LOCAL_CONFIG_PATH.exists():
+        return {}
+    try:
+        with LOCAL_CONFIG_PATH.open("rb") as fh:
+            loaded = tomllib.load(fh)
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    dialog = data.get("dialog")
-    if not isinstance(dialog, dict):
-        dialog = {}
-    dialog["skip"] = skip
-    dialog["last"] = last
-    data["dialog"] = dialog
 
+def write_local_config(data: dict[str, Any]) -> bool:
+    """Write dextro.local.toml while keeping top-level scalars and all section tables."""
     lines = ["# Local machine overrides written by Dextro; gitignored."]
     top_scalars = [(k, v) for k, v in data.items() if not isinstance(v, dict)]
     tables = [(k, v) for k, v in data.items() if isinstance(v, dict)]
@@ -190,8 +241,54 @@ def save_dialog_prefs(last: str, skip: bool) -> None:
     try:
         LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         LOCAL_CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return True
     except OSError as exc:
         log(f"warning: could not write {LOCAL_CONFIG_PATH.name}: {exc}")
+        return False
+
+
+def save_local_updates(
+    *,
+    dialog: tuple[str, bool] | None = None,
+    display: tuple[int, int, int] | None = None,
+) -> bool:
+    """Persist changed [dialog] and/or [display] settings into dextro.local.toml."""
+    if dialog is None and display is None:
+        return True
+
+    data = load_local_config()
+    if dialog is not None:
+        last, skip = dialog
+        dialog_table = data.get("dialog")
+        if not isinstance(dialog_table, dict):
+            dialog_table = {}
+        dialog_table["skip"] = skip
+        dialog_table["last"] = last
+        data["dialog"] = dialog_table
+
+    if display is not None:
+        width, height, dpi = display
+        display_table = data.get("display")
+        if not isinstance(display_table, dict):
+            display_table = {}
+        display_table["width"] = width
+        display_table["height"] = height
+        display_table["dpi"] = dpi
+        data["display"] = display_table
+
+    return write_local_config(data)
+
+
+def save_dialog_prefs(last: str, skip: bool) -> bool:
+    """Persist [dialog] skip and last into dextro.local.toml while keeping other sections."""
+    return save_local_updates(dialog=(last, skip))
+
+
+def save_display_prefs(width: int, height: int, dpi: int) -> bool:
+    """Persist [display] width, height, dpi if they differ from the effective config."""
+    if (width, height, dpi) == load_display_prefs():
+        return True
+    return save_local_updates(display=(width, height, dpi))
 
 
 def show_dialog(zenity: str, serial: str = "") -> str | None:
@@ -233,7 +330,63 @@ def show_dialog(zenity: str, serial: str = "") -> str | None:
     return choice or None
 
 
-def dispatch_action(action: str, serial: str) -> None:
+def show_resolution_dialog(
+    zenity: str,
+    current: tuple[int, int, int],
+    serial: str = "",
+) -> str | None:
+    """Show the DeX display resolution radiolist with the current value preselected."""
+    text = "Choose DeX display resolution"
+    if serial:
+        text = f"{text} ({transport_label(serial)})"
+    cmd = [
+        zenity,
+        "--list",
+        "--radiolist",
+        "--width=460",
+        "--height=340",
+        "--title",
+        "Dextro",
+        "--text",
+        text,
+        "--ok-label=Start",
+        "--cancel-label=Dismiss",
+        "--column",
+        "",
+        "--column",
+        "Resolution",
+        "--column",
+        "Note",
+        "--hide-header",
+        "--print-column=2",
+    ]
+    matched = False
+    for width, height, dpi, note in RESOLUTION_PRESETS:
+        selected = (width, height, dpi) == current
+        if selected:
+            matched = True
+        cmd.extend(
+            [
+                "TRUE" if selected else "FALSE",
+                format_resolution_label(width, height, dpi),
+                note,
+            ]
+        )
+    if not matched:
+        cmd.extend(["TRUE", format_resolution_label(*current), "custom"])
+
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    choice = res.stdout.strip()
+    return choice or None
+
+
+def dispatch_action(
+    action: str,
+    serial: str,
+    resolution: tuple[int, int, int] | None = None,
+) -> None:
     """Execute a resolved action ('dex', 'mirror', or 'charge') without blocking the watcher."""
     if action == "charge":
         print(f"{serial}: {ACTION_CHARGE}", flush=True)
@@ -247,6 +400,9 @@ def dispatch_action(action: str, serial: str) -> None:
     cmd = [str(DEXTRO_BIN), "--mode", action]
     if is_wifi_serial(serial):
         cmd.extend(["--transport", "wifi"])
+    if action == "dex" and resolution is not None:
+        width, height, dpi = resolution
+        cmd.extend(["--resolution", f"{width}x{height}@{dpi}"])
     log(f"{serial}: action '{action}', launching {' '.join(cmd)}")
     try:
         child = subprocess.Popen(cmd)
@@ -262,17 +418,23 @@ def dispatch_action(action: str, serial: str) -> None:
     threading.Thread(target=reap, daemon=True).start()
 
 
-def dispatch_choice(choice: str | None, serial: str) -> None:
-    """Act on the user's dialog selection and update [dialog] preferences."""
+def dispatch_choice(
+    choice: str | None,
+    serial: str,
+    zenity: str | None = None,
+) -> None:
+    """Act on the user's dialog selection and update saved preferences when changed."""
     if choice is None:
         log(f"{serial}: dialog dismissed")
         return
 
+    current_skip, current_last = load_dialog_prefs()
+
     if choice == ACTION_ALWAYS:
-        _, last = load_dialog_prefs()
-        save_dialog_prefs(last=last, skip=True)
-        log(f"{serial}: selected '{ACTION_ALWAYS}', saved [dialog] skip=true last='{last}'")
-        dispatch_action(last, serial)
+        if not current_skip:
+            save_dialog_prefs(last=current_last, skip=True)
+        log(f"{serial}: selected '{ACTION_ALWAYS}', saved [dialog] skip=true last='{current_last}'")
+        dispatch_action(current_last, serial)
         return
 
     action = CHOICE_TO_ACTION.get(choice)
@@ -280,8 +442,33 @@ def dispatch_choice(choice: str | None, serial: str) -> None:
         log(f"{serial}: unrecognized dialog choice {choice!r}")
         return
 
-    save_dialog_prefs(last=action, skip=False)
-    dispatch_action(action, serial)
+    dialog_update = (action, False) if (current_last != action or current_skip) else None
+    display_update: tuple[int, int, int] | None = None
+    fallback_resolution: tuple[int, int, int] | None = None
+
+    if action == "dex" and zenity is not None:
+        current_display = load_display_prefs()
+        res_choice = show_resolution_dialog(zenity, current_display, serial)
+        if res_choice is None:
+            log(f"{serial}: resolution dialog dismissed")
+            return
+        chosen_display = parse_resolution_choice(res_choice)
+        if chosen_display is None:
+            log(f"{serial}: unrecognized resolution choice {res_choice!r}")
+            return
+        if chosen_display != current_display:
+            display_update = chosen_display
+            log(
+                f"{serial}: resolution changed to "
+                f"{chosen_display[0]}x{chosen_display[1]}@{chosen_display[2]}"
+            )
+
+    if dialog_update is not None or display_update is not None:
+        written = save_local_updates(dialog=dialog_update, display=display_update)
+        if not written and display_update is not None:
+            fallback_resolution = display_update
+
+    dispatch_action(action, serial, resolution=fallback_resolution)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -369,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                 dispatch_action(last, serial)
                 return
             choice = show_dialog(zenity, serial)
-            dispatch_choice(choice, serial)
+            dispatch_choice(choice, serial, zenity=zenity)
         finally:
             with lock:
                 active_dialogs.discard(key)

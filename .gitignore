@@ -9,3 +9,6 @@ dist/
 # Python leftovers (helpers only)
 __pycache__/
 *.pyc
+
+# Published tree (its own git repository)
+public/

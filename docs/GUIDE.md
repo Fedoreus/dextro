@@ -54,6 +54,13 @@ Settings live in `dextro.toml` (overlaid by `dextro.local.toml`) in `~/.config/d
 | `quality` | `fast`, `balanced`, `sharp` | `sharp` | H.265 stream: 16M/30fps, 40M/60fps, or 80M/60fps |
 | `audio` | `false`, `true` | `false` | `false` passes `--no-audio` so sound stays on the phone |
 
+## What Dextro does on the phone
+
+- Keeps the phone awake while DeX or mirror runs (`--stay-awake`) so the virtual display does not sleep after 30 seconds.
+- In DeX mode, raises the screen-off timeout to 10 minutes (`--screen-off-timeout=600`) and lets `scrcpy-server` restore the phone's own timeout on exit, even if I pull the USB cable.
+- Hides the Android on-screen keyboard on the DeX display (`--display-ime-policy=hide`) so it does not cover windows while I type on my Linux keyboard, and enables Android 17 desktop windowing (`--vd-desktop-mode`) on SDK 37+ phones.
+- Samsung's phone-as-touchpad mode cannot be started over non-root ADB (SystemUI does not export `TouchpadActivity`), so I leave the phone screen usable for normal phone apps and drive DeX with my Linux mouse and keyboard.
+
 ## Wi-Fi fallback
 
 Keep the phone and laptop on the same Wi-Fi, enable **Developer options → Wireless debugging**, tap **Pair device with pairing code**, and pair once:

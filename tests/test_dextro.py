@@ -72,10 +72,18 @@ elif args[:2] == ["mdns", "services"]:
 elif args[:1] == ["connect"]:
     print("failed to connect to " + args[1])
 elif "getprop" in args:
-    n = bump("getprop")
-    if n < cfg.get("getprop_fail_first", 0):
-        sys.exit(1)
-    print(cfg.get("serialno", "PHONE1"))
+    idx = args.index("getprop")
+    prop = args[idx + 1] if idx + 1 < len(args) else ""
+    if prop == "ro.build.version.sdk":
+        note("adb_getprop_sdk", argv=args)
+        if cfg.get("sdk_fail"):
+            sys.exit(1)
+        print(cfg.get("sdk", 37))
+    else:
+        n = bump("getprop")
+        if n < cfg.get("getprop_fail_first", 0):
+            sys.exit(1)
+        print(cfg.get("serialno", "PHONE1"))
 '''
 
 FLATPAK_STUB = r'''#!/usr/bin/env python3
@@ -103,7 +111,14 @@ cfg = json.load(open(os.environ["FAKE_CFG"]))
 with open(os.environ["FAKE_LOG"], "a") as fh:
     fh.write(json.dumps({"kind": "zenity", "argv": sys.argv[1:]}) + "\n")
 time.sleep(cfg.get("zenity_delay", 0))
-mode = cfg.get("zenity", "cancel")
+raw = cfg.get("zenity", "cancel")
+if isinstance(raw, list):
+    p = os.path.join(os.environ["FAKE_DIR"], "zenity_calls")
+    n = int(open(p).read()) if os.path.exists(p) else 0
+    open(p, "w").write(str(n + 1))
+    mode = raw[min(n, len(raw) - 1)]
+else:
+    mode = raw
 if mode == "kill":
     os.kill(os.getpid(), signal.SIGKILL)
 if mode == "cancel":
@@ -229,15 +244,88 @@ class ArgvTests(SandboxCase):
             "--max-fps=60",
             "--no-audio",
             "--new-display=1440x900/240",
+            "--stay-awake",
+            "--screen-off-timeout=600",
+            "--vd-desktop-mode",
+            "--display-ime-policy=hide",
         ):
             self.assertIn(flag, argv)
+        self.assertNotIn("-S", argv)
+        self.assertNotIn("--turn-screen-off", argv)
         self.assertEqual(argv[-2:], ["-s", "R5GX4K1AB2CD"])
         self.assertFalse([a for a in argv if a.startswith("--video-bitrate")])
 
+    def test_dex_behaviour_flags_sdk_37(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "sdk": 37})
+        res = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(
+            "--stay-awake --screen-off-timeout=600 --vd-desktop-mode --display-ime-policy=hide",
+            res.stdout,
+        )
+        argv = shlex.split(res.stdout)
+        self.assertNotIn("-S", argv)
+        self.assertNotIn("--turn-screen-off", argv)
+        self.assertEqual(len(sb.events("adb_getprop_sdk")), 1)
+
+    def test_dex_omits_vd_desktop_mode_on_sdk_34(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "sdk": 34})
+        res = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = shlex.split(res.stdout)
+        self.assertIn("--stay-awake", argv)
+        self.assertIn("--screen-off-timeout=600", argv)
+        self.assertIn("--display-ime-policy=hide", argv)
+        self.assertNotIn("--vd-desktop-mode", argv)
+        self.assertNotIn("-S", argv)
+        self.assertNotIn("--turn-screen-off", argv)
+
+    def test_dex_skips_vd_desktop_mode_when_getprop_fails(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "sdk_fail": True})
+        res = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = shlex.split(res.stdout)
+        self.assertIn("--stay-awake", argv)
+        self.assertIn("--screen-off-timeout=600", argv)
+        self.assertIn("--display-ime-policy=hide", argv)
+        self.assertNotIn("--vd-desktop-mode", argv)
+
     def test_mirror_has_no_new_display(self) -> None:
-        sb = self.sandbox()
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "sdk": 37})
         argv = shlex.split(sb.dextro("--print-cmd", "--mode", "mirror").stdout)
         self.assertFalse([a for a in argv if a.startswith("--new-display")])
+        self.assertIn("--stay-awake", argv)
+        self.assertNotIn("--screen-off-timeout=600", argv)
+        self.assertNotIn("--vd-desktop-mode", argv)
+        self.assertFalse([a for a in argv if a.startswith("--display-ime-policy")])
+        self.assertNotIn("-S", argv)
+        self.assertNotIn("--turn-screen-off", argv)
+        self.assertEqual(sb.events("adb_getprop_sdk"), [])
+
+    def test_sdk_lookup_is_cached_for_run(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]], "sdk": 37})
+        code = textwrap.dedent(
+            """
+            import importlib.machinery, importlib.util, sys
+            loader = importlib.machinery.SourceFileLoader("dextro_mod", sys.argv[1])
+            spec = importlib.util.spec_from_loader("dextro_mod", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            adb = mod.find_tool("adb")
+            assert mod.get_device_sdk(adb, "R5GX4K1AB2CD") == 37
+            assert mod.get_device_sdk(adb, "R5GX4K1AB2CD") == 37
+            """
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code, str(sb.bin / "dextro")],
+            env=sb.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            cwd=sb.dir,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.events("adb_getprop_sdk")), 1)
 
     def test_no_shell_true_anywhere(self) -> None:
         for name in ("dextro", "dextro-watch"):
@@ -260,6 +348,39 @@ class ArgvTests(SandboxCase):
         res = sb.dextro("--print-cmd", "--transport", "wifi")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(shlex.split(res.stdout)[-2:], ["-s", name])
+
+    def test_resolution_flag_with_dpi_overrides_without_saving(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        res = sb.dextro(
+            "--print-cmd",
+            "--transport",
+            "usb",
+            "--mode",
+            "dex",
+            "--resolution",
+            "1920x1080@240",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        argv = shlex.split(res.stdout)
+        self.assertIn("--new-display=1920x1080/240", argv)
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+    def test_resolution_flag_without_dpi_keeps_config_dpi(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        sb.write("dextro.toml", "[display]\nwidth = 2400\nheight = 1080\ndpi = 280\n")
+        res = sb.dextro("--print-cmd", "--mode", "dex", "--resolution", "1920x1080")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--new-display=1920x1080/280", shlex.split(res.stdout))
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+    def test_resolution_flag_invalid_exits_2(self) -> None:
+        sb = self.sandbox()
+        for bad in ("bad", "1920", "0x1080@240", "1920x0", "1920x1080@0", "1920x1080/240", "1920x1080@"):
+            with self.subTest(bad=bad):
+                res = sb.dextro("--print-cmd", "--resolution", bad)
+                self.assertEqual(res.returncode, 2, (bad, res.stdout, res.stderr))
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertTrue(res.stderr.startswith("dextro:"), res.stderr)
 
 
 class ConfigTests(SandboxCase):
@@ -348,7 +469,16 @@ class FallbackTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(runs), 2)
         self.assertTrue(any(a.startswith("--new-display") for a in runs[0]))
+        self.assertIn("--vd-desktop-mode", runs[0])
+        self.assertIn("--screen-off-timeout=600", runs[0])
+        self.assertIn("--display-ime-policy=hide", runs[0])
+        self.assertIn("--stay-awake", runs[0])
         self.assertFalse(any(a.startswith("--new-display") for a in runs[1]))
+        self.assertIn("--stay-awake", runs[1])
+        self.assertNotIn("--vd-desktop-mode", runs[1])
+        self.assertNotIn("--screen-off-timeout=600", runs[1])
+        self.assertFalse(any(a.startswith("--display-ime-policy") for a in runs[1]))
+        self.assertEqual(len(sb.events("adb_getprop_sdk")), 1)
         self.assertIn("falling back to mirror", res.stderr)
 
     def test_fallback_mirror_failure_is_reported(self) -> None:
@@ -437,7 +567,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex",
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240",
         )
         self.assertEqual(sb.events("flatpak"), [])
 
@@ -454,7 +584,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B usb R5GX4K1AB2CD speed=5000 quality=fast mode=mirror",
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=5000 quality=fast mode=mirror res=1440x900@240",
         )
         self.assertEqual(sb.events("flatpak"), [])
 
@@ -470,7 +600,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex",
+            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
         )
         self.assertEqual(sb.events("flatpak"), [])
 
@@ -480,9 +610,36 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: none usb - quality=sharp mode=dex",
+            "dextro: none usb - quality=sharp mode=dex res=1440x900@240",
         )
         self.assertEqual(sb.events("flatpak"), [])
+
+    def test_status_reflects_saved_display_and_resolution_override(self) -> None:
+        sb = self.sandbox({"devices": []})
+        local_text = "[display]\nwidth = 2400\nheight = 1080\ndpi = 280\n"
+        sb.write("dextro.local.toml", local_text)
+
+        res = sb.dextro("--status")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none usb - quality=sharp mode=dex res=2400x1080@280",
+        )
+
+        res = sb.dextro("--status", "--resolution", "1600x900")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none usb - quality=sharp mode=dex res=1600x900@280",
+        )
+
+        res = sb.dextro("--status", "--resolution", "1280x800@240")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            "dextro: none usb - quality=sharp mode=dex res=1280x800@240",
+        )
+        self.assertEqual((sb.dir / "dextro.local.toml").read_text(), local_text)
 
 
 class WatchTests(SandboxCase):
@@ -498,7 +655,7 @@ class WatchTests(SandboxCase):
         sb = self.sandbox(
             {
                 "track": [["frame_split", ["R5GX4K1AB2CD"]], ["sleep", 5]],
-                "zenity": "DeX desktop on this screen",
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
             }
         )
         sb.stub_dextro()
@@ -507,13 +664,24 @@ class WatchTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertLess(time.monotonic() - start, 4, "--once must not wait for adb to end")
         zen = sb.events("zenity")
-        self.assertEqual(len(zen), 1)
+        self.assertEqual(len(zen), 2)
         argv = zen[0]["argv"]
         self.assertIn("--width=460", argv)
         self.assertIn("--height=300", argv)
         self.assertIn("--ok-label=Start", argv)
         self.assertIn("--cancel-label=Dismiss", argv)
         self.assertIn("Galaxy S25 Ultra connected (USB)", argv)
+        res_argv = zen[1]["argv"]
+        for preset in (
+            "1440x900 @ 240",
+            "1920x1080 @ 240",
+            "1600x900 @ 240",
+            "1280x800 @ 240",
+            "2400x1080 @ 280",
+        ):
+            self.assertIn(preset, res_argv)
+        idx = res_argv.index("1440x900 @ 240")
+        self.assertEqual(res_argv[idx - 1], "TRUE")
         rows = self.events_of(sb, "dextro", wait=3)
         self.assertEqual(rows[0]["argv"], ["--mode", "dex"])
 
@@ -579,6 +747,127 @@ class WatchTests(SandboxCase):
         self.assertIn('last = "mirror"', saved)
         self.assertIn('host = "192.168.1.50"', saved)
 
+    def test_resolution_change_persists_preserves_sections_and_preselects_next(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "2400x1080 @ 280"],
+                "devices": [["R5GX4K1AB2CD", "device"]],
+            }
+        )
+        sb.write(
+            "dextro.local.toml",
+            '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n\n[dialog]\nskip = false\nlast = "dex"\n',
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "dex"])
+
+        saved = (sb.dir / "dextro.local.toml").read_text()
+        self.assertIn("[display]", saved)
+        self.assertIn("width = 2400", saved)
+        self.assertIn("height = 1080", saved)
+        self.assertIn("dpi = 280", saved)
+        self.assertIn('host = "192.168.1.50"', saved)
+        self.assertIn("adb_port = 5556", saved)
+        self.assertIn('last = "dex"', saved)
+
+        # Next dialog must preselect the saved 2400x1080 @ 280 resolution.
+        (sb.dir / "zenity_calls").unlink(missing_ok=True)
+        res2 = sb.watch("--once", timeout=10)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        res_argv = sb.events("zenity")[-1]["argv"]
+        self.assertEqual(res_argv[res_argv.index("2400x1080 @ 280") - 1], "TRUE")
+        self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
+
+        # Restore real dextro and confirm it picks up the saved [display].
+        shutil.copy(REPO / "bin" / "dextro", sb.bin / "dextro")
+        cmd_res = sb.dextro("--print-cmd")
+        self.assertEqual(cmd_res.returncode, 0, cmd_res.stderr)
+        self.assertIn("--new-display=2400x1080/280", shlex.split(cmd_res.stdout))
+
+    def test_resolution_unchanged_does_not_rewrite_local_toml(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+        # With an existing dextro.local.toml matching the chosen resolution, do not rewrite it.
+        local_path = sb.dir / "dextro.local.toml"
+        original = "# custom note\n\n[display]\nwidth = 1920\nheight = 1080\ndpi = 240\n"
+        sb.write("dextro.local.toml", original)
+        mtime_before = local_path.stat().st_mtime_ns
+        sb.set_cfg(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "1920x1080 @ 240"],
+            }
+        )
+        (sb.dir / "zenity_calls").unlink(missing_ok=True)
+        res2 = sb.watch("--once", timeout=10)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(local_path.read_text(), original)
+        self.assertEqual(local_path.stat().st_mtime_ns, mtime_before)
+
+    def test_resolution_dialog_dismissed_does_not_launch_or_save(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "cancel"],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sb.events("dextro"), [])
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+        self.assertIn("resolution dialog dismissed", res.stderr)
+
+    def test_custom_config_resolution_is_preselected_in_dialog(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "2560x1440 @ 240"],
+            }
+        )
+        sb.write("dextro.local.toml", "[display]\nwidth = 2560\nheight = 1440\ndpi = 240\n")
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res_argv = sb.events("zenity")[1]["argv"]
+        self.assertIn("2560x1440 @ 240", res_argv)
+        self.assertEqual(res_argv[res_argv.index("2560x1440 @ 240") - 1], "TRUE")
+        self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
+
+    def test_parse_resolution_choice_variants(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("dextro_watch_mod", str(REPO / "bin" / "dextro-watch"))
+        spec = importlib.util.spec_from_loader("dextro_watch_mod", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        self.assertEqual(mod.parse_resolution_choice("1440x900 @ 240"), (1440, 900, 240))
+        self.assertEqual(mod.parse_resolution_choice("1920x1080 @ 240"), (1920, 1080, 240))
+        self.assertEqual(mod.parse_resolution_choice("1600x900 @ 240"), (1600, 900, 240))
+        self.assertEqual(mod.parse_resolution_choice("1280x800 @ 240"), (1280, 800, 240))
+        self.assertEqual(mod.parse_resolution_choice("2400x1080 @ 280"), (2400, 1080, 280))
+        self.assertEqual(mod.parse_resolution_choice("  1920X1080@240 "), (1920, 1080, 240))
+        self.assertIsNone(mod.parse_resolution_choice(""))
+        self.assertIsNone(mod.parse_resolution_choice("0x900 @ 240"))
+        self.assertIsNone(mod.parse_resolution_choice("1920x1080"))
+        self.assertIsNone(mod.parse_resolution_choice("bogus"))
+
     def test_debounce_short_replug(self) -> None:
         sb = self.sandbox(
             {"track": [["frame", ["S1"]], ["sleep", 0.3], ["frame", []], ["sleep", 0.3],
@@ -630,7 +919,10 @@ class WatchTests(SandboxCase):
 
     def test_launched_dextro_is_reaped(self) -> None:
         sb = self.sandbox(
-            {"track": [["frame", ["S1"]], ["sleep", 4]], "zenity": "DeX desktop on this screen"}
+            {
+                "track": [["frame", ["S1"]], ["sleep", 4]],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
+            }
         )
         sb.stub_dextro()
         proc = subprocess.Popen(

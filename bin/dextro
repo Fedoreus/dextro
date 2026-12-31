@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import selectors
 import shlex
 import shutil
@@ -27,6 +28,8 @@ CONFIG_PATH = CONFIG_DIR / "dextro.toml"
 LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
 FLATPAK_APP = "com.genymobile.scrcpy"
 DEX_FAIL_WINDOW_SECS = 15.0
+MIN_DESKTOP_MODE_SDK = 37
+_SDK_CACHE: dict[tuple[str, str], int | None] = {}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "dex",
@@ -63,6 +66,7 @@ ALLOWED_KEYS: dict[str, Any] = {
 VALID_MODES = ("dex", "mirror")
 VALID_TRANSPORTS = ("usb", "wifi")
 VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
+RESOLUTION_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)(?:\s*@\s*(\d+))?\s*$")
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -112,6 +116,27 @@ def load_config() -> dict[str, Any]:
 
 def is_pos_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def parse_resolution(spec: str, default_dpi: int) -> tuple[int, int, int]:
+    """Parse WxH@DPI or WxH (keeping default_dpi) into positive (width, height, dpi)."""
+    match = RESOLUTION_RE.match(spec)
+    if not match:
+        print(
+            f"dextro: invalid --resolution {spec!r} (expected WxH or WxH@DPI)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    width = int(match.group(1))
+    height = int(match.group(2))
+    dpi = int(match.group(3)) if match.group(3) is not None else default_dpi
+    if width <= 0 or height <= 0 or dpi <= 0:
+        print(
+            f"dextro: invalid --resolution {spec!r} (width, height, and dpi must be positive integers)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return width, height, dpi
 
 
 def validate_config(cfg: dict[str, Any]) -> None:
@@ -296,8 +321,11 @@ def format_status(
         other = "wifi" if preferred == "usb" else "usb"
         chosen = pick(other)
 
+    display = cfg["display"]
+    res_field = f"res={display['width']}x{display['height']}@{display['dpi']}"
+
     if chosen is None:
-        return f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']}"
+        return f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']} {res_field}"
 
     transport, serial, props = chosen
     model = props.get("model") or "unknown"
@@ -306,6 +334,7 @@ def format_status(
         parts.append(f"speed={read_usb_speed(props.get('usb'))}")
     parts.append(f"quality={cfg['quality']}")
     parts.append(f"mode={cfg['mode']}")
+    parts.append(res_field)
     return " ".join(parts)
 
 
@@ -487,7 +516,37 @@ def resolve_device_passive(cfg: dict[str, Any], adb: str | None) -> str | None:
     return None
 
 
-def build_scrcpy_cmd(cfg: dict[str, Any], serial: str | None) -> list[str]:
+def get_device_sdk(adb: str | None, serial: str | None) -> int | None:
+    """Return the phone's Android SDK level (cached for this run), or None on failure."""
+    if not adb or not serial:
+        return None
+    key = (adb, serial)
+    if key in _SDK_CACHE:
+        return _SDK_CACHE[key]
+    sdk: int | None = None
+    try:
+        res = subprocess.run(
+            [adb, "-s", serial, "shell", "getprop", "ro.build.version.sdk"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            raw = res.stdout.strip()
+            if raw.isdigit():
+                sdk = int(raw)
+    except (OSError, subprocess.SubprocessError):
+        sdk = None
+    _SDK_CACHE[key] = sdk
+    return sdk
+
+
+def build_scrcpy_cmd(
+    cfg: dict[str, Any],
+    serial: str | None,
+    sdk: int | None = None,
+) -> list[str]:
     """Derive the complete scrcpy command line from Dextro's three settings."""
     codec, bitrate, fps = QUALITY_PROFILES[cfg["quality"]]
     cmd = [
@@ -503,6 +562,13 @@ def build_scrcpy_cmd(cfg: dict[str, Any], serial: str | None) -> list[str]:
     if cfg["mode"] == "dex":
         display = cfg["display"]
         cmd.append(f"--new-display={display['width']}x{display['height']}/{display['dpi']}")
+        cmd.append("--stay-awake")
+        cmd.append("--screen-off-timeout=600")
+        if sdk is not None and sdk >= MIN_DESKTOP_MODE_SDK:
+            cmd.append("--vd-desktop-mode")
+        cmd.append("--display-ime-policy=hide")
+    else:
+        cmd.append("--stay-awake")
     if serial:
         cmd.extend(["-s", serial])
     return cmd
@@ -602,9 +668,10 @@ def run_dex_with_fallback(
     cfg: dict[str, Any],
     serial: str,
     stopper: SignalStopper,
+    sdk: int | None = None,
 ) -> int:
     """Launch DeX mode and fall back to mirror if the virtual display fails to start."""
-    dex_cmd = build_scrcpy_cmd(cfg, serial)
+    dex_cmd = build_scrcpy_cmd(cfg, serial, sdk=sdk)
     start = time.monotonic()
     saw_new_display = False
 
@@ -690,6 +757,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Override config quality profile.",
     )
     parser.add_argument(
+        "--resolution",
+        metavar="WxH[@DPI]",
+        help="Override DeX display resolution for this run without saving (e.g. 1920x1080@240 or 1920x1080).",
+    )
+    parser.add_argument(
         "--print-cmd",
         action="store_true",
         help="Print the shell-quoted scrcpy command line and exit without launching.",
@@ -705,12 +777,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     cfg = load_config()
+    validate_config(cfg)
     if args.mode is not None:
         cfg["mode"] = args.mode
     if args.transport is not None:
         cfg["transport"] = args.transport
     if args.quality is not None:
         cfg["quality"] = args.quality
+    if args.resolution is not None:
+        width, height, dpi = parse_resolution(args.resolution, cfg["display"]["dpi"])
+        cfg["display"] = {"width": width, "height": height, "dpi": dpi}
     validate_config(cfg)
 
     adb = find_tool("adb", "/usr/sbin/adb")
@@ -721,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.print_cmd:
         serial = resolve_device_passive(cfg, adb)
-        print(shlex.join(build_scrcpy_cmd(cfg, serial)))
+        sdk = get_device_sdk(adb, serial) if cfg["mode"] == "dex" else None
+        print(shlex.join(build_scrcpy_cmd(cfg, serial, sdk=sdk)))
         return 0
 
     check_scrcpy_installed()
@@ -736,7 +813,8 @@ def main(argv: list[str] | None = None) -> int:
     stopper.install()
     try:
         if cfg["mode"] == "dex":
-            return run_dex_with_fallback(cfg, serial, stopper)
+            sdk = get_device_sdk(adb, serial)
+            return run_dex_with_fallback(cfg, serial, stopper, sdk=sdk)
         return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
     finally:
         stopper.close()
