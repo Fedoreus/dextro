@@ -3,7 +3,7 @@
 
 mode = "dex"          # "dex" | "mirror"
 transport = "usb"     # "usb" | "wifi"
-quality = "sharp"     # "fast" | "balanced" | "sharp"
+quality = "balanced"  # "fast" | "balanced" | "sharp" (measured: docs/measurements-motion.md)
 audio = false         # false keeps sound on the phone
 
 [display]             # used by mode = "dex"

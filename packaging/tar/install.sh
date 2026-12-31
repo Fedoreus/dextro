@@ -60,6 +60,7 @@ sed "s|^ExecStart=.*|ExecStart=${BIN_DIR}/dextro-watch|" \
     "${SRC_ROOT}/systemd/dextro-watch.service" > "${UNIT_DST}"
 
 systemctl --user daemon-reload
+systemctl --user import-environment WAYLAND_DISPLAY PATH 2>/dev/null || true
 systemctl --user enable --now dextro-watch.service
 
 flatpak override --user --device=all com.genymobile.scrcpy

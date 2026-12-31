@@ -20,22 +20,41 @@ from typing import Any, BinaryIO, Iterator
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEXTRO_BIN = SCRIPT_DIR / "dextro"
-if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
-    CONFIG_DIR = REPO_ROOT
-elif REPO_ROOT == Path.home() / ".local":
+if os.environ.get("APPIMAGE"):
     CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
+    CONFIG_PATH = (
+        CONFIG_DIR / "dextro.toml"
+        if (CONFIG_DIR / "dextro.toml").exists()
+        else REPO_ROOT / "dextro.toml"
+    )
+    LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
 else:
-    CONFIG_DIR = REPO_ROOT
-CONFIG_PATH = CONFIG_DIR / "dextro.toml"
-LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
+    if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
+        CONFIG_DIR = REPO_ROOT
+    elif REPO_ROOT == Path.home() / ".local":
+        CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
+    else:
+        CONFIG_DIR = REPO_ROOT
+    CONFIG_PATH = CONFIG_DIR / "dextro.toml"
+    LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
 DEBOUNCE_SECS = 3.0
 
 ACTION_DEX = "DeX desktop on this screen"
 ACTION_MIRROR = "Mirror phone screen"
 ACTION_CHARGE = "Charge & transfer only"
-ACTION_ALWAYS = "[ ] always do the last choice"
 
 VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
+
+
+def format_always_action(last: str) -> str:
+    """Plain-language radiolist label naming the saved action (no fake checkbox)."""
+    return f"Always run last choice ({last}) and skip this dialog"
+
+
+def is_always_action(choice: str) -> bool:
+    return choice.startswith("Always run last choice (") and choice.endswith(
+        ") and skip this dialog"
+    )
 
 DEFAULT_DISPLAY = (1440, 900, 240)
 
@@ -291,9 +310,14 @@ def save_display_prefs(width: int, height: int, dpi: int) -> bool:
     return save_local_updates(display=(width, height, dpi))
 
 
-def format_dialog_text(serial: str = "", state: str = "device") -> str:
-    """Build short, plain dialog text for the connected phone."""
-    text = "Galaxy S25 Ultra connected"
+def format_dialog_text(
+    serial: str = "",
+    state: str = "device",
+    model: str | None = None,
+) -> str:
+    """Build short, plain dialog text naming the connected phone model and transport."""
+    label = model.strip() if model and model.strip() else "Phone"
+    text = f"{label} connected"
     if serial:
         text = f"{text} via {transport_label(serial)}"
     if state == "unauthorized":
@@ -304,9 +328,15 @@ def format_dialog_text(serial: str = "", state: str = "device") -> str:
     return text
 
 
-def show_dialog(zenity: str, serial: str = "", state: str = "device") -> str | None:
+def show_dialog(
+    zenity: str,
+    serial: str = "",
+    state: str = "device",
+    model: str | None = None,
+    last: str = "dex",
+) -> str | None:
     """Show the Dextro mode dialog and return the chosen row or None."""
-    text = format_dialog_text(serial, state=state)
+    text = format_dialog_text(serial, state=state, model=model)
     cmd = [
         zenity,
         "--list",
@@ -332,7 +362,7 @@ def show_dialog(zenity: str, serial: str = "", state: str = "device") -> str | N
         "FALSE",
         ACTION_CHARGE,
         "FALSE",
-        ACTION_ALWAYS,
+        format_always_action(last),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -345,11 +375,16 @@ def show_resolution_dialog(
     zenity: str,
     current: tuple[int, int, int],
     serial: str = "",
+    model: str | None = None,
 ) -> str | None:
     """Show the DeX display resolution radiolist with the current value preselected."""
     text = "Choose DeX display resolution"
     if serial:
-        text = f"{text} ({transport_label(serial)})"
+        label = model.strip() if model and model.strip() else ""
+        if label:
+            text = f"{text} ({label}, {transport_label(serial)})"
+        else:
+            text = f"{text} ({transport_label(serial)})"
     cmd = [
         zenity,
         "--list",
@@ -433,6 +468,7 @@ def dispatch_choice(
     choice: str | None,
     serial: str,
     zenity: str | None = None,
+    model: str | None = None,
 ) -> None:
     """Act on the user's dialog selection and update saved preferences when changed."""
     if choice is None:
@@ -441,10 +477,10 @@ def dispatch_choice(
 
     current_skip, current_last = load_dialog_prefs()
 
-    if choice == ACTION_ALWAYS:
+    if is_always_action(choice):
         if not current_skip:
             save_dialog_prefs(last=current_last, skip=True)
-        log(f"{serial}: selected '{ACTION_ALWAYS}', saved [dialog] skip=true last='{current_last}'")
+        log(f"{serial}: selected '{choice}', saved [dialog] skip=true last='{current_last}'")
         dispatch_action(current_last, serial)
         return
 
@@ -459,7 +495,7 @@ def dispatch_choice(
 
     if action == "dex" and zenity is not None:
         current_display = load_display_prefs()
-        res_choice = show_resolution_dialog(zenity, current_display, serial)
+        res_choice = show_resolution_dialog(zenity, current_display, serial, model=model)
         if res_choice is None:
             log(f"{serial}: resolution dialog dismissed")
             return
@@ -536,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     active_dialogs: set[str] = set()
     active_serials: set[str] = set()
     identity_cache: dict[str, str] = {}
+    model_cache: dict[str, str] = {}
     present_keys: dict[str, str] = {}
 
     def identity(serial: str) -> str:
@@ -560,6 +597,26 @@ def main(argv: list[str] | None = None) -> int:
         # event only: caching it would pin the phone to a wrong key for good.
         return serial
 
+    def device_model(serial: str) -> str | None:
+        """Read the phone's model from adb; never cache a failed lookup."""
+        cached = model_cache.get(serial)
+        if cached is not None:
+            return cached
+        try:
+            out = subprocess.run(
+                [adb, "-s", serial, "shell", "getprop", "ro.product.model"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            value = out.stdout.strip()
+            if out.returncode == 0 and value:
+                model_cache[serial] = value
+                return value
+        except Exception:
+            pass
+        return None
+
     def prompt_worker(serial: str, key: str, state: str = "device") -> None:
         try:
             skip, last = load_dialog_prefs()
@@ -567,8 +624,9 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"{serial}: dialog skipped ([dialog].skip = true), running last choice '{last}'")
                 dispatch_action(last, serial)
                 return
-            choice = show_dialog(zenity, serial, state=state)
-            dispatch_choice(choice, serial, zenity=zenity)
+            model = device_model(serial) if state == "device" else None
+            choice = show_dialog(zenity, serial, state=state, model=model, last=last)
+            dispatch_choice(choice, serial, zenity=zenity, model=model)
         finally:
             with lock:
                 active_dialogs.discard(key)

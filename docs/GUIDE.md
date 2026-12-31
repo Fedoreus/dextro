@@ -17,7 +17,7 @@ cd dextro-<version>
 ./packaging/tar/install.sh            # installs into ~/.local/bin (use --prefix DIR to change)
 ```
 
-`install.sh` copies `dextro` and `dextro-watch`, enables `dextro-watch.service` under `systemd --user`, and grants Flatpak `scrcpy` USB access (`flatpak override --user --device=all com.genymobile.scrcpy`). Make sure `~/.local/bin` is on your `PATH`.
+`install.sh` copies `dextro` and `dextro-watch`, imports `WAYLAND_DISPLAY` and `PATH` into `systemd --user`, enables `dextro-watch.service`, and grants Flatpak `scrcpy` USB access (`flatpak override --user --device=all com.genymobile.scrcpy`). Make sure `~/.local/bin` is on your `PATH`.
 
 ## One-time phone setup
 
@@ -42,10 +42,14 @@ Check the link first with `dextro --status` (or `bin/dextro --status` from a rep
 dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex
 ```
 
-- **Plug-in dialog:** With `dextro-watch.service` running, plugging in the phone opens a dialog with **DeX desktop on this screen**, **Mirror phone screen**, **Charge & transfer only**, and **[ ] always do the last choice** (which saves `skip = true` in `dextro.local.toml` and runs your previous choice automatically next time; set `skip = false` to bring the dialog back).
-- **Manual run:** Run `dextro` (or `bin/dextro`) with optional overrides: `--mode`, `--transport`, `--quality`, or `--print-cmd`. If DeX fails to start within 15 seconds, Dextro falls back to mirror automatically.
+- **Plug-in dialog:** With `dextro-watch.service` running, plugging in the phone opens a dialog with **DeX desktop on this screen**, **Mirror phone screen**, **Charge & transfer only**, and **Always run last choice (dex) and skip this dialog** (naming whichever action ran last: `dex`, `mirror`, or `charge`). Picking that fourth row runs the named action right away and saves `skip = true` in `dextro.local.toml` so future plug-ins skip the prompt; set `skip = false` under `[dialog]` to bring the dialog back.
+- **Manual run:** Run `dextro` (or `bin/dextro`) with optional overrides: `--mode`, `--transport`, `--quality`, `--resolution`, or `--print-cmd`. If DeX fails to start within 15 seconds, Dextro falls back to mirror automatically.
+- **Single-instance guard:** Each running session holds a lockfile at `$XDG_RUNTIME_DIR/dextro-<mode>.lock` (fallback `/tmp/dextro-<mode>.lock`). Starting a second session of the same mode prints `dextro: a <mode> session is already running` and exits `4` without disturbing the active `scrcpy` window.
 
-Settings live in `dextro.toml` (overlaid by `dextro.local.toml`) in `~/.config/dextro/` for `~/.local/bin` installs, or the repo root when running `bin/dextro`:
+Settings live in `dextro.toml` (overlaid by `dextro.local.toml`) in:
+
+- `~/.config/dextro/` (or `$XDG_CONFIG_HOME/dextro/`) for `~/.local/bin` installs and AppImage runs (when `APPIMAGE` is set, Dextro looks for `dextro.toml` there first and falls back to the bundled copy, while keeping `dextro.local.toml` in the XDG config dir);
+- the repo root when running `bin/dextro` directly from a checkout.
 
 | Setting | Values | Default | What it controls |
 |---|---|---|---|
@@ -59,6 +63,7 @@ Settings live in `dextro.toml` (overlaid by `dextro.local.toml`) in `~/.config/d
 - Keeps the phone awake while DeX or mirror runs (`--stay-awake`) so the virtual display does not sleep after 30 seconds.
 - In DeX mode, raises the screen-off timeout to 10 minutes (`--screen-off-timeout=600`) and lets `scrcpy-server` restore the phone's own timeout on exit, even if I pull the USB cable.
 - Hides the Android on-screen keyboard on the DeX display (`--display-ime-policy=hide`) so it does not cover windows while I type on my Linux keyboard, and enables Android 17 desktop windowing (`--vd-desktop-mode`) on SDK 37+ phones.
+- Checks whether the phone is asleep or locked before launching DeX (in the same `adb shell` probe that reads the SDK level). If it is locked, Dextro prints a reminder to stderr (`dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX`) and still starts the window so DeX appears as soon as I unlock the phone.
 - Samsung's phone-as-touchpad mode cannot be started over non-root ADB (SystemUI does not export `TouchpadActivity`), so I leave the phone screen usable for normal phone apps and drive DeX with my Linux mouse and keyboard.
 
 ## Wi-Fi fallback

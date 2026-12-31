@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import fcntl
 import os
 import re
 import selectors
@@ -14,22 +17,56 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
-    CONFIG_DIR = REPO_ROOT
-elif REPO_ROOT == Path.home() / ".local":
-    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
-else:
-    CONFIG_DIR = REPO_ROOT
-CONFIG_PATH = CONFIG_DIR / "dextro.toml"
-LOCAL_CONFIG_PATH = CONFIG_DIR / "dextro.local.toml"
+
+
+def _xdg_config_dir(env: Mapping[str, str]) -> Path:
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "dextro"
+    home = env.get("HOME")
+    base = Path(home) if home else Path.home()
+    return base / ".config" / "dextro"
+
+
+def resolve_config_paths(
+    repo_root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path, Path]:
+    """Return (config_dir, config_path, local_config_path)."""
+    environ = os.environ if env is None else env
+    if environ.get("APPIMAGE"):
+        config_dir = _xdg_config_dir(environ)
+        user_cfg = config_dir / "dextro.toml"
+        repo_cfg = repo_root / "dextro.toml"
+        config_path = user_cfg if user_cfg.exists() else repo_cfg
+        return config_dir, config_path, config_dir / "dextro.local.toml"
+    if (repo_root / "dextro.toml").exists() or (repo_root / "dextro.local.toml").exists():
+        config_dir = repo_root
+    elif repo_root == Path.home() / ".local":
+        config_dir = _xdg_config_dir(environ)
+    else:
+        config_dir = repo_root
+    return config_dir, config_dir / "dextro.toml", config_dir / "dextro.local.toml"
+
+
+CONFIG_DIR, CONFIG_PATH, LOCAL_CONFIG_PATH = resolve_config_paths()
 FLATPAK_APP = "com.genymobile.scrcpy"
 DEX_FAIL_WINDOW_SECS = 15.0
 MIN_DESKTOP_MODE_SDK = 37
-_SDK_CACHE: dict[tuple[str, str], int | None] = {}
+DEVICE_PROBE_SHELL_CMD = (
+    "getprop ro.build.version.sdk; "
+    "dumpsys power | grep mWakefulness; "
+    "dumpsys window | grep mDreamingLockscreen; "
+    "true"
+)
+LOCKED_WAKEFULNESS_RE = re.compile(r"\bmWakefulness=(Dozing|Asleep)\b")
+LOCKED_DREAMING_RE = re.compile(r"\bmDreamingLockscreen=true\b")
+_DEVICE_PROBE_CACHE: dict[tuple[str, str], tuple[int | None, bool]] = {}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "dex",
@@ -306,6 +343,70 @@ def has_samsung_usb_device() -> bool:
     return False
 
 
+def _thunderbolt_roots(base_path: Path | str | None = None) -> list[Path]:
+    """Return Thunderbolt sysfs directories to inspect."""
+    if base_path is not None:
+        return [Path(base_path)]
+    env_root = os.environ.get("DEXTRO_SYS_THUNDERBOLT_DEVICES")
+    if env_root:
+        return [Path(env_root)]
+    return [Path("/sys/class/thunderbolt"), Path("/sys/bus/thunderbolt/devices")]
+
+
+def has_thunderbolt_dponly(base_path: Path | str | None = None) -> bool:
+    """Return True if any Thunderbolt domain under base_path reads 'dponly'."""
+    for root in _thunderbolt_roots(base_path):
+        try:
+            domains = sorted(p for p in root.iterdir() if p.name.startswith("domain"))
+        except OSError:
+            continue
+        for domain in domains:
+            sec_path = domain / "security"
+            try:
+                if sec_path.read_text(encoding="utf-8").strip().lower() == "dponly":
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def diagnose_thunderbolt_usb(base_path: Path | str | None = None) -> str | None:
+    """Return a Thunderbolt hint when sysfs/cmdline show a likely USB-C blocker."""
+    domains: list[Path] = []
+    for root in _thunderbolt_roots(base_path):
+        try:
+            domains.extend(sorted(p for p in root.iterdir() if p.name.startswith("domain")))
+        except OSError:
+            continue
+    if not domains:
+        return None
+
+    for domain in domains:
+        sec_path = domain / "security"
+        try:
+            sec = sec_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if sec in ("dponly", "user", "secure"):
+            return (
+                f"phone not connected (Thunderbolt security is {sec} — "
+                "set BIOS Thunderbolt Security Level to No Security; see docs/usb-bringup.md)"
+            )
+
+    cmdline_path = Path(os.environ.get("DEXTRO_PROC_CMDLINE", "/proc/cmdline"))
+    try:
+        tokens = set(cmdline_path.read_text(encoding="utf-8").split())
+    except OSError:
+        return None
+    missing = [arg for arg in ("pci=realloc", "pcie_port_pm=off") if arg not in tokens]
+    if missing:
+        return (
+            f"phone not connected (Thunderbolt host missing {' '.join(missing)}; "
+            "see docs/usb-bringup.md)"
+        )
+    return None
+
+
 def has_flatpak_usb_grant(flatpak: str | None) -> bool | None:
     """Return whether Flatpak scrcpy has effective `devices=all;`, or None if unknown."""
     if not flatpak:
@@ -341,8 +442,9 @@ def format_status(
     cfg: dict[str, Any],
     adb: str | None,
     transport_explicit: bool = False,
+    thunderbolt_root: Path | str | None = None,
 ) -> str:
-    """Build the single-line --status report without launching scrcpy."""
+    """Build the --status report (plus one optional `hint:` line when unusable)."""
     devices = list_adb_devices_detailed(adb) if adb else []
     ready = [(serial, props) for serial, state, props in devices if state == "device"]
     unauthorized = [(serial, props) for serial, state, props in devices if state == "unauthorized"]
@@ -381,6 +483,17 @@ def format_status(
 
     display = cfg["display"]
     res_field = f"res={display['width']}x{display['height']}@{display['dpi']}"
+    dialog_cfg = cfg.get("dialog")
+    dialog_field: str | None = None
+    if isinstance(dialog_cfg, dict) and dialog_cfg.get("skip") is True:
+        last_action = dialog_cfg.get("last") or "dex"
+        dialog_field = f"dialog=skip({last_action})"
+
+    def finish(parts: list[str], hint: str | None = None) -> str:
+        if dialog_field is not None:
+            parts.append(dialog_field)
+        line = " ".join(parts)
+        return f"{line}\nhint: {hint}" if hint else line
 
     chosen = pick_preferred(ready)
     if chosen is not None:
@@ -392,11 +505,20 @@ def format_status(
         parts.append(f"quality={cfg['quality']}")
         parts.append(f"mode={cfg['mode']}")
         parts.append(res_field)
+        hint: str | None = None
         if transport == "usb":
             flatpak = find_tool("flatpak", "/usr/sbin/flatpak")
             if has_flatpak_usb_grant(flatpak) is False:
-                parts.append(f"hint=run: flatpak override --user --device=all {FLATPAK_APP}")
-        return " ".join(parts)
+                hint = (
+                    f"Flatpak scrcpy lacks USB access "
+                    f"(run: flatpak override --user --device=all {FLATPAK_APP})"
+                )
+            elif is_usb_serial(serial) and has_thunderbolt_dponly(thunderbolt_root):
+                hint = (
+                    "thunderbolt security is DisplayPort-only: "
+                    "set Security Level = No Security in BIOS"
+                )
+        return finish(parts, hint)
 
     unauth = pick_preferred(unauthorized)
     if unauth is not None:
@@ -407,8 +529,7 @@ def format_status(
         parts.append(f"quality={cfg['quality']}")
         parts.append(f"mode={cfg['mode']}")
         parts.append(res_field)
-        parts.append("hint=phone has not accepted the USB-debugging prompt (or USB debugging is off)")
-        return " ".join(parts)
+        return finish(parts, "accept the USB-debugging prompt on the phone")
 
     off = pick_preferred(offline)
     if off is not None:
@@ -420,30 +541,39 @@ def format_status(
         parts.append(f"mode={cfg['mode']}")
         parts.append(res_field)
         if transport == "usb":
-            parts.append("hint=device is offline: unplug and replug the cable")
+            hint = "device is offline (unplug and replug the USB cable)"
         else:
-            parts.append("hint=device is offline: reconnect Wi-Fi ADB or toggle Wireless debugging")
-        return " ".join(parts)
+            hint = "device is offline (reconnect Wi-Fi ADB or toggle Wireless debugging)"
+        return finish(parts, hint)
 
     if not adb:
         hint = "adb is not installed"
     elif preferred == "wifi":
         if cfg["wifi"].get("host"):
-            hint = "no Wi-Fi device: check Wireless debugging on the phone or reconnect saved host"
+            hint = (
+                "no Wi-Fi device (saved host port may have rotated — "
+                "check Wireless debugging or reconnect)"
+            )
         else:
-            hint = "no Wi-Fi device: enable Wireless debugging on the phone and pair with adb pair"
+            hint = "no Wi-Fi device (enable Wireless debugging on the phone and pair once with adb pair)"
     elif has_samsung_usb_device():
         hint = (
-            "Samsung USB device present but not in adb: "
-            "unlock the phone, enable USB debugging, or accept the prompt"
+            "Samsung USB device present but not in adb "
+            "(enable USB debugging or accept the prompt on the phone)"
         )
     else:
-        hint = "no device: plug the cable, unlock the phone, accept the USB-debugging prompt"
+        hint = diagnose_thunderbolt_usb() or "phone not connected (USB debugging on? Auto Blocker off?)"
 
-    return (
-        f"dextro: none {preferred} - quality={cfg['quality']} mode={cfg['mode']} "
-        f"{res_field} hint={hint}"
-    )
+    parts = [
+        "dextro:",
+        "none",
+        preferred,
+        "-",
+        f"quality={cfg['quality']}",
+        f"mode={cfg['mode']}",
+        res_field,
+    ]
+    return finish(parts, hint)
 
 
 def is_usb_serial(serial: str) -> bool:
@@ -579,15 +709,17 @@ def resolve_device(cfg: dict[str, Any], adb: str) -> str:
                     file=sys.stderr,
                 )
                 sys.exit(2)
-        print("no USB device found (adb devices)", file=sys.stderr)
+        print("dextro: no USB device found (adb devices)", file=sys.stderr)
         sys.exit(2)
 
     wifi = cfg["wifi"]
     host = wifi.get("host")
     adb_port = wifi["adb_port"]
 
+    tried_host: str | None = None
     if host:
         candidate = host if ":" in host else f"{host}:{adb_port}"
+        tried_host = candidate
         if _adb_connect_and_verify(adb, candidate):
             save_wifi_host(candidate)
             return candidate
@@ -602,11 +734,18 @@ def resolve_device(cfg: dict[str, Any], adb: str) -> str:
             save_wifi_host(serial)
             return serial
 
-    print(
-        "dextro: no Wi-Fi device found (set wifi.host in dextro.local.toml "
-        "or enable Wireless debugging on the phone)",
-        file=sys.stderr,
-    )
+    if tried_host:
+        print(
+            f"dextro: saved Wi-Fi target {tried_host} refused connection "
+            "(Wireless debugging port may have rotated — check Wireless debugging or re-enable mDNS)",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "dextro: no Wi-Fi device found (no saved wifi.host and no _adb-tls-connect._tcp mDNS service — "
+            "enable Wireless debugging on the phone and run adb pair once)",
+            file=sys.stderr,
+        )
     sys.exit(2)
 
 
@@ -633,30 +772,47 @@ def resolve_device_passive(cfg: dict[str, Any], adb: str | None) -> str | None:
     return None
 
 
-def get_device_sdk(adb: str | None, serial: str | None) -> int | None:
-    """Return the phone's Android SDK level (cached for this run), or None on failure."""
-    if not adb or not serial:
-        return None
-    key = (adb, serial)
-    if key in _SDK_CACHE:
-        return _SDK_CACHE[key]
+def parse_device_probe(stdout: str) -> tuple[int | None, bool]:
+    """Parse Android SDK level and locked state from the combined adb shell probe."""
     sdk: int | None = None
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.isdigit():
+            sdk = int(stripped)
+            break
+    is_locked = bool(
+        LOCKED_WAKEFULNESS_RE.search(stdout) or LOCKED_DREAMING_RE.search(stdout)
+    )
+    return sdk, is_locked
+
+
+def probe_device_state(adb: str | None, serial: str | None) -> tuple[int | None, bool]:
+    """Return (sdk, is_locked) from one cached adb shell call."""
+    if not adb or not serial:
+        return None, False
+    key = (adb, serial)
+    if key in _DEVICE_PROBE_CACHE:
+        return _DEVICE_PROBE_CACHE[key]
+    result: tuple[int | None, bool] = (None, False)
     try:
         res = subprocess.run(
-            [adb, "-s", serial, "shell", "getprop", "ro.build.version.sdk"],
+            [adb, "-s", serial, "shell", DEVICE_PROBE_SHELL_CMD],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
         if res.returncode == 0:
-            raw = res.stdout.strip()
-            if raw.isdigit():
-                sdk = int(raw)
+            result = parse_device_probe(res.stdout)
     except (OSError, subprocess.SubprocessError):
-        sdk = None
-    _SDK_CACHE[key] = sdk
-    return sdk
+        result = (None, False)
+    _DEVICE_PROBE_CACHE[key] = result
+    return result
+
+
+def get_device_sdk(adb: str | None, serial: str | None) -> int | None:
+    """Return the phone's Android SDK level (cached for this run), or None on failure."""
+    return probe_device_state(adb, serial)[0]
 
 
 def build_scrcpy_cmd(
@@ -679,16 +835,80 @@ def build_scrcpy_cmd(
     if cfg["mode"] == "dex":
         display = cfg["display"]
         cmd.append(f"--new-display={display['width']}x{display['height']}/{display['dpi']}")
+        # Display 0 and the virtual display share DisplayGroup 0, so the phone's 30 s
+        # screen_off_timeout sleeps DeX too. --stay-awake covers plugged-in USB only;
+        # --screen-off-timeout=600 matches Samsung's external_display_screen_timeout
+        # (10 min) and covers both USB and battery Wi-Fi. Both restore on-device in
+        # scrcpy-server on exit.
         cmd.append("--stay-awake")
         cmd.append("--screen-off-timeout=600")
+        # Android 17 / One UI 9 (SDK 37+) needs --vd-desktop-mode so WMShell marks the
+        # virtual display desktop-first with freeform desks. Never pass
+        # --no-vd-system-decorations: it breaks SecondaryLauncher / DexTaskbarWindow.
         if sdk is not None and sdk >= MIN_DESKTOP_MODE_SDK:
             cmd.append("--vd-desktop-mode")
+        # Hardcoded to hide (not local or fallback) because I type on my Linux keyboard
+        # and do not want the Android soft keyboard covering DeX or popping up on Display 0;
+        # not worth adding a config key for.
         cmd.append("--display-ime-policy=hide")
-    else:
-        cmd.append("--stay-awake")
     if serial:
         cmd.extend(["-s", serial])
     return cmd
+
+
+def note_wifi_stay_awake(cfg: dict[str, Any]) -> None:
+    """Log once on stderr that --stay-awake is USB-only when DeX runs over Wi-Fi."""
+    if cfg["mode"] == "dex" and cfg["transport"] == "wifi":
+        print(
+            "dextro: note: --stay-awake is USB-only; Wi-Fi on battery relies on --screen-off-timeout=600",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+class SessionLockError(Exception):
+    """Raised when another Dextro process already holds the lock for a mode."""
+
+
+def session_lock_path(mode: str, env: Mapping[str, str] | None = None) -> Path:
+    """Return the single-instance lockfile path under XDG_RUNTIME_DIR or /tmp."""
+    environ = os.environ if env is None else env
+    runtime_dir = environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and os.path.isdir(runtime_dir):
+        base = Path(runtime_dir)
+    else:
+        base = Path("/tmp")
+    return base / f"dextro-{mode}.lock"
+
+
+@contextlib.contextmanager
+def acquire_session_lock(mode: str, lock_path: Path | None = None) -> Iterator[Path]:
+    """Acquire a non-blocking exclusive flock for this mode and release it on exit."""
+    path = lock_path if lock_path is not None else session_lock_path(mode)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise SessionLockError(mode) from exc
+            raise
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+        yield path
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 class SignalStopper:
@@ -915,26 +1135,52 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_cmd:
         serial = resolve_device_passive(cfg, adb)
         sdk = get_device_sdk(adb, serial) if cfg["mode"] == "dex" else None
+        note_wifi_stay_awake(cfg)
         print(shlex.join(build_scrcpy_cmd(cfg, serial, sdk=sdk)))
         return 0
 
-    check_scrcpy_installed()
-    if not adb:
-        print("dextro: adb not found on PATH or at /usr/sbin/adb", file=sys.stderr)
-        sys.exit(2)
-
-    ensure_wayland_env()
-    serial = resolve_device(cfg, adb)
-
-    stopper = SignalStopper()
-    stopper.install()
     try:
-        if cfg["mode"] == "dex":
-            sdk = get_device_sdk(adb, serial)
-            return run_dex_with_fallback(cfg, serial, stopper, sdk=sdk)
-        return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
-    finally:
-        stopper.close()
+        with acquire_session_lock(cfg["mode"]):
+            check_scrcpy_installed()
+            if not adb:
+                print("dextro: adb not found on PATH or at /usr/sbin/adb", file=sys.stderr)
+                sys.exit(2)
+
+            ensure_wayland_env()
+            serial = resolve_device(cfg, adb)
+            if cfg["transport"] == "usb":
+                flatpak = find_tool("flatpak", "/usr/sbin/flatpak")
+                if has_flatpak_usb_grant(flatpak) is False:
+                    print(
+                        f"dextro: Flatpak {FLATPAK_APP} lacks USB access; "
+                        f"run: flatpak override --user --device=all {FLATPAK_APP}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+
+            stopper = SignalStopper()
+            stopper.install()
+            try:
+                if cfg["mode"] == "dex":
+                    note_wifi_stay_awake(cfg)
+                    sdk, is_locked = probe_device_state(adb, serial)
+                    if is_locked:
+                        print(
+                            "dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    return run_dex_with_fallback(cfg, serial, stopper, sdk=sdk)
+                return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
+            finally:
+                stopper.close()
+    except SessionLockError:
+        print(
+            f"dextro: a {cfg['mode']} session is already running",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 4
 
 
 if __name__ == "__main__":

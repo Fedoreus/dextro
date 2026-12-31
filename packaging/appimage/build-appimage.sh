@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Skeleton recipe to pack Dextro as an AppImage via appimagetool.
+# Pack Dextro as an AppImage via appimagetool.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APPIMAGE_DIR="${REPO_ROOT}/packaging/appimage"
+ARCH="${ARCH:-x86_64}"
+LOCAL_TOOL="${HOME}/.local/share/dextro-tools/appimagetool-${ARCH}.AppImage"
 
-if ! command -v appimagetool >/dev/null 2>&1; then
-    echo "build-appimage.sh: appimagetool is not installed on this machine" >&2
+if [[ -n "${APPIMAGETOOL:-}" ]]; then
+    TOOL="${APPIMAGETOOL}"
+elif command -v appimagetool >/dev/null 2>&1; then
+    TOOL="$(command -v appimagetool)"
+elif [[ -x "${LOCAL_TOOL}" ]]; then
+    TOOL="${LOCAL_TOOL}"
+else
+    echo "build-appimage.sh: appimagetool not found on PATH or at ${LOCAL_TOOL}" >&2
     exit 1
 fi
 
@@ -17,7 +25,7 @@ else
 fi
 
 DIST_DIR="${REPO_ROOT}/dist"
-OUT="${DIST_DIR}/Dextro-${VERSION}-x86_64.AppImage"
+OUT="${DIST_DIR}/Dextro-${VERSION}-${ARCH}.AppImage"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 
@@ -32,5 +40,10 @@ cp "${APPIMAGE_DIR}/dextro.desktop" "${APPDIR}/dextro.desktop"
 cp "${APPIMAGE_DIR}/dextro.svg" "${APPDIR}/dextro.svg"
 chmod +x "${APPDIR}/AppRun" "${APPDIR}/bin/dextro" "${APPDIR}/bin/dextro-watch"
 
-ARCH="${ARCH:-x86_64}" appimagetool "${APPDIR}" "${OUT}"
+TOOL_ARGS=()
+if [[ "${TOOL}" == *.AppImage ]]; then
+    TOOL_ARGS+=(--appimage-extract-and-run)
+fi
+
+ARCH="${ARCH}" "${TOOL}" "${TOOL_ARGS[@]}" "${APPDIR}" "${OUT}"
 echo "${OUT}"
