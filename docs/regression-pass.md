@@ -87,7 +87,7 @@ Physical unplug of the cable remains a manual check to exercise the real sysfs d
 
 - `bin/dextro --status --transport wifi` → `dextro: SM_S938B wifi adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp quality=sharp mode=dex res=1440x900@240` (`rc=0`).
 - `timeout -k 5 10 bin/dextro --mode mirror --transport wifi`:
-  - Fell back from stale port `5555` in `dextro.local.toml` to mDNS discovery (`192.168.1.50:33599`), connected via ADB, and updated `[wifi].adb_port = 33599` in `dextro.local.toml`.
+  - Fell back from stale port `35519` in `dextro.local.toml` to mDNS discovery (`192.168.1.50:33599`), connected via ADB, and updated `[wifi].adb_port = 33599` in `dextro.local.toml`.
   - Opened mirror stream with hardware VA-API decode: `INFO: --> (tcpip) 192.168.1.50:33599 device SM_S938B`, `INFO: Video decoding: vaapi`, `INFO: Texture (VA-API): 1080x2340` (`rc=124`).
 - Cleanup: `adb disconnect 192.168.1.50:33599` → `disconnected 192.168.1.50:33599`; `flatpak ps` clean; `screen_off_timeout=30000`, `stay_on_while_plugged_in=0`.
 
@@ -113,3 +113,4 @@ Physical unplug of the cable remains a manual check to exercise the real sysfs d
   - Phone settings after the test: `screen_off_timeout=30000`, `stay_on_while_plugged_in=0` — restored.
 - **Locked phone warning (R5) confirmed live.** The same run happened while the phone was locked, and stderr carried `dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX` before `New display: 1440x900/240 (id=74)`.
 - **Unlock check is blocked by the PIN:** `dumpsys power` shows `mWakefulness=Dozing`, `mDreamingLockscreen=true`; `adb shell wm dismiss-keyguard` and `input keyevent 224` do not pass a PIN screen, so the unlocked-pixels check still needs the phone's PIN typed by hand.
+- **Unlocked DeX confirmed (manual unlock by the owner).** With the phone unlocked (`mWakefulness=Awake`, `mDreamingLockscreen=false`), `bin/dextro --transport usb --mode dex` produced virtual display `mDisplayId=76` ("scrcpy") with the DeX launcher focused and visible: `mCurrentFocus=Window{… com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}`, `visible=true` — DeX desktop renders on the Linux monitor as expected.
