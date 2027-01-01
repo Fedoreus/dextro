@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -49,6 +50,8 @@ DEFAULT_DISPLAY = (1440, 900, 240)
 WIFI_DEFAULT_DISPLAY = (1280, 800, 240)
 DEFAULT_MAX_FPS = 60
 WIFI_DEFAULT_MAX_FPS = 30
+DEFAULT_SCREEN_ASPECT: tuple[int, int] = (16, 9)
+DRM_SYSFS_DIR = Path("/sys/class/drm")
 
 RESOLUTION_PRESETS: tuple[tuple[int, int, int, str], ...] = (
     (1440, 900, 240, "default"),
@@ -77,6 +80,9 @@ FPS_PRESETS_WIFI: tuple[tuple[int, str], ...] = (
 
 RESOLUTION_CHOICE_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*@\s*(\d+)\b")
 FPS_CHOICE_RE = re.compile(r"^\s*(\d+)\s*fps\b", re.IGNORECASE)
+SCREEN_ASPECT_RE = re.compile(r"^\s*(\d+)\s*[xX:]\s*(\d+)\s*$")
+DRM_PANEL_RE = re.compile(r"^card\d+-(?:eDP|DSI)(?:-|$)", re.IGNORECASE)
+DRM_MODE_RE = re.compile(r"^\s*(\d+)[xX](\d+)(?:[ip])?\s*$")
 
 CHOICE_TO_ACTION: dict[str, str] = {
     ACTION_DEX: "dex",
@@ -169,6 +175,110 @@ def is_pos_int(value: Any) -> bool:
 
 def format_resolution_label(width: int, height: int, dpi: int) -> str:
     return f"{width}x{height} @ {dpi}"
+
+
+def _reduce_aspect(width: int, height: int) -> tuple[int, int]:
+    """Reduce positive (width, height) by gcd, using conventional 16:10 for 8:5."""
+    if not is_pos_int(width) or not is_pos_int(height):
+        raise ValueError("width and height must be positive integers")
+    divisor = math.gcd(width, height)
+    rw, rh = width // divisor, height // divisor
+    if (rw, rh) == (8, 5):
+        return (16, 10)
+    return (rw, rh)
+
+
+def aspect_ratio(width: int, height: int) -> str:
+    """Return a display aspect ratio like '16:10', '16:9', or '20:9'."""
+    rw, rh = _reduce_aspect(width, height)
+    return f"{rw}:{rh}"
+
+
+def _parse_aspect_spec(text: str) -> tuple[int, int] | None:
+    """Parse 'WxH' or 'W:H' into a reduced positive (w, h) pair, or None."""
+    match = SCREEN_ASPECT_RE.match(text)
+    if not match:
+        return None
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        return None
+    return _reduce_aspect(width, height)
+
+
+def screen_aspect(
+    env: Mapping[str, str] | None = None,
+    drm_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Return the host screen aspect as a reduced (w, h) pair (default 16:9)."""
+    environ = os.environ if env is None else env
+    override = environ.get("DEXTRO_SCREEN_ASPECT")
+    if override:
+        parsed = _parse_aspect_spec(override)
+        if parsed is not None:
+            return parsed
+
+    root = drm_dir
+    if root is None:
+        env_drm = environ.get("DEXTRO_SYS_DRM")
+        root = Path(env_drm) if env_drm else DRM_SYSFS_DIR
+
+    try:
+        entries = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not DRM_PANEL_RE.match(entry.name) or not entry.is_dir():
+            continue
+        try:
+            status = (entry / "status").read_text(encoding="utf-8", errors="replace").strip()
+            if status != "connected":
+                continue
+            modes_text = (entry / "modes").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in modes_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            match = DRM_MODE_RE.match(line)
+            if match:
+                width, height = int(match.group(1)), int(match.group(2))
+                if width > 0 and height > 0:
+                    return _reduce_aspect(width, height)
+            break
+
+    return DEFAULT_SCREEN_ASPECT
+
+
+def aspect_bars(
+    width: int,
+    height: int,
+    screen: tuple[int, int] = DEFAULT_SCREEN_ASPECT,
+) -> str:
+    """Return where black bars fall when fitting width x height on a screen of aspect screen."""
+    sw, sh = screen
+    if not is_pos_int(width) or not is_pos_int(height) or not is_pos_int(sw) or not is_pos_int(sh):
+        raise ValueError("dimensions must be positive integers")
+    lhs = width * sh
+    rhs = sw * height
+    if lhs == rhs:
+        return ""
+    if lhs < rhs:
+        return "bars sides"
+    return "bars top/bottom"
+
+
+def format_resolution_note(
+    width: int,
+    height: int,
+    note: str = "",
+    screen: tuple[int, int] = DEFAULT_SCREEN_ASPECT,
+) -> str:
+    """Combine the black-bars hint with any existing preset note."""
+    bars = aspect_bars(width, height, screen)
+    parts = [part for part in (bars, note) if part]
+    return ", ".join(parts)
 
 
 def format_fps_label(fps: int) -> str:
@@ -499,12 +609,13 @@ def show_resolution_dialog(
     serial: str = "",
     model: str | None = None,
 ) -> str | None:
-    """Show the DeX display resolution radiolist with the current value preselected."""
+    """Show the DeX display resolution radiolist with aspect ratio and bars notes."""
     wifi = is_wifi_serial(serial)
     presets = WIFI_RESOLUTION_PRESETS if wifi else RESOLUTION_PRESETS
     effective_current = (
         current if (not wifi or current in WIFI_RESOLUTION_SET) else WIFI_DEFAULT_DISPLAY
     )
+    screen = screen_aspect()
     text = "Choose DeX display resolution"
     if serial:
         label = model.strip() if model and model.strip() else ""
@@ -517,7 +628,7 @@ def show_resolution_dialog(
         "--list",
         "--radiolist",
         "--no-markup",
-        "--width=420",
+        "--width=460",
         "--height=320",
         "--title",
         "Dextro",
@@ -529,6 +640,8 @@ def show_resolution_dialog(
         "",
         "--column",
         "Resolution",
+        "--column",
+        "Aspect",
         "--column",
         "Note",
         "--hide-header",
@@ -543,11 +656,20 @@ def show_resolution_dialog(
             [
                 "TRUE" if selected else "FALSE",
                 format_resolution_label(width, height, dpi),
-                note,
+                aspect_ratio(width, height),
+                format_resolution_note(width, height, note, screen),
             ]
         )
     if not matched and not wifi:
-        cmd.extend(["TRUE", format_resolution_label(*effective_current), "custom"])
+        cw, ch, cdpi = effective_current
+        cmd.extend(
+            [
+                "TRUE",
+                format_resolution_label(cw, ch, cdpi),
+                aspect_ratio(cw, ch),
+                format_resolution_note(cw, ch, "custom", screen),
+            ]
+        )
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:

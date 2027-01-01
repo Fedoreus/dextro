@@ -233,6 +233,8 @@ class Sandbox:
         self.sys_usb.mkdir()
         self.sys_tb = self.dir / "sys_tb"
         self.sys_tb.mkdir()
+        self.sys_drm = self.dir / "sys_drm"
+        self.sys_drm.mkdir()
         self.runtime_dir = self.dir / "runtime"
         self.runtime_dir.mkdir()
         self.proc_cmdline = self.dir / "cmdline"
@@ -245,11 +247,13 @@ class Sandbox:
             FAKE_DIR=str(self.dir),
             DEXTRO_SYS_USB_DEVICES=str(self.sys_usb),
             DEXTRO_SYS_THUNDERBOLT_DEVICES=str(self.sys_tb),
+            DEXTRO_SYS_DRM=str(self.sys_drm),
             DEXTRO_PROC_CMDLINE=str(self.proc_cmdline),
             XDG_RUNTIME_DIR=str(self.runtime_dir),
             WAYLAND_DISPLAY="wayland-fake",
         )
         self.env.pop("APPIMAGE", None)
+        self.env.pop("DEXTRO_SCREEN_ASPECT", None)
 
     def set_usb_speed(self, port: str, speed: str) -> None:
         port_dir = self.sys_usb / port
@@ -268,6 +272,13 @@ class Sandbox:
 
     def set_proc_cmdline(self, text: str) -> None:
         self.proc_cmdline.write_text(f"{text}\n")
+
+    def set_drm_panel(self, connector: str, status: str, modes: str | None = None) -> None:
+        panel_dir = self.sys_drm / connector
+        panel_dir.mkdir(parents=True, exist_ok=True)
+        (panel_dir / "status").write_text(f"{status}\n")
+        if modes is not None:
+            (panel_dir / "modes").write_text(modes)
 
     def set_cfg(self, cfg: dict) -> None:
         self.cfg_path.write_text(json.dumps(cfg))
@@ -309,10 +320,22 @@ class Sandbox:
             cmd, env=run_env, capture_output=True, text=True, timeout=timeout, cwd=self.dir
         )
 
-    def watch(self, *args: str, timeout: float = 30):
+    def watch(
+        self,
+        *args: str,
+        timeout: float = 30,
+        env_overrides: dict[str, str | None] | None = None,
+    ):
+        run_env = dict(self.env)
+        if env_overrides:
+            for key, value in env_overrides.items():
+                if value is None:
+                    run_env.pop(key, None)
+                else:
+                    run_env[key] = value
         return subprocess.run(
             [sys.executable, str(self.bin / "dextro-watch"), *args],
-            env=self.env, capture_output=True, text=True, timeout=timeout, cwd=self.dir,
+            env=run_env, capture_output=True, text=True, timeout=timeout, cwd=self.dir,
         )
 
     def cleanup(self) -> None:
@@ -1167,26 +1190,32 @@ class WatchTests(SandboxCase):
         self.assertFalse(any("Always run last choice" in tok or "skip this dialog" in tok for tok in argv))
         self.assertFalse(any("[ ]" in tok for tok in argv))
         res_argv = zen[1]["argv"]
-        self.assertIn("--width=420", res_argv)
+        self.assertIn("--width=460", res_argv)
         self.assertIn("--height=320", res_argv)
         self.assertIn("--title", res_argv)
         self.assertEqual(res_argv[res_argv.index("--title") + 1], "Dextro")
         self.assertIn("--ok-label=Next", res_argv)
         self.assertIn("--cancel-label=Dismiss", res_argv)
         self.assertIn("--print-column=2", res_argv)
+        self.assertIn("Aspect", res_argv)
         self.assertIn("Note", res_argv)
         self.assertIn("Choose DeX display resolution (SM-S938B, USB)", res_argv)
-        for preset in (
-            "1440x900 @ 240",
-            "1920x1080 @ 240",
-            "1600x900 @ 240",
-            "1280x800 @ 240",
-            "2400x1080 @ 280",
-        ):
-            self.assertIn(preset, res_argv)
-        idx = res_argv.index("1440x900 @ 240")
-        self.assertEqual(res_argv[idx - 1], "TRUE")
+        row_tokens = res_argv[res_argv.index("--print-column=2") + 1 :]
+        self.assertEqual(len(row_tokens), 5 * 4)
+        rows = [tuple(row_tokens[i : i + 4]) for i in range(0, len(row_tokens), 4)]
+        self.assertEqual(
+            rows,
+            [
+                ("TRUE", "1440x900 @ 240", "16:10", "bars sides, default"),
+                ("FALSE", "1920x1080 @ 240", "16:9", ""),
+                ("FALSE", "1600x900 @ 240", "16:9", ""),
+                ("FALSE", "1280x800 @ 240", "16:10", "bars sides"),
+                ("FALSE", "2400x1080 @ 280", "20:9", "bars top/bottom, phone aspect"),
+            ],
+        )
         fps_argv = zen[2]["argv"]
+        self.assertIn("--width=340", fps_argv)
+        self.assertIn("--height=260", fps_argv)
         self.assertIn("--ok-label=Start", fps_argv)
         self.assertIn("--cancel-label=Dismiss", fps_argv)
         self.assertIn("Choose DeX frame rate (SM-S938B, USB)", fps_argv)
@@ -1474,14 +1503,23 @@ class WatchTests(SandboxCase):
         self.assertEqual(len(zen), 3)
 
         res_argv = zen[1]["argv"]
-        self.assertIn("--width=420", res_argv)
+        self.assertIn("--width=460", res_argv)
         self.assertIn("--height=320", res_argv)
-        for allowed in ("1440x900 @ 240", "1280x800 @ 240", "1600x900 @ 240"):
-            self.assertIn(allowed, res_argv)
+        self.assertIn("Aspect", res_argv)
+        self.assertIn("--print-column=2", res_argv)
+        row_tokens = res_argv[res_argv.index("--print-column=2") + 1 :]
+        self.assertEqual(len(row_tokens), 3 * 4)
+        wifi_rows = [tuple(row_tokens[i : i + 4]) for i in range(0, len(row_tokens), 4)]
+        self.assertEqual(
+            wifi_rows,
+            [
+                ("FALSE", "1440x900 @ 240", "16:10", "bars sides"),
+                ("TRUE", "1280x800 @ 240", "16:10", "bars sides, default"),
+                ("FALSE", "1600x900 @ 240", "16:9", ""),
+            ],
+        )
         for disallowed in ("1920x1080 @ 240", "2400x1080 @ 280"):
             self.assertNotIn(disallowed, res_argv)
-        self.assertEqual(res_argv[res_argv.index("1280x800 @ 240") - 1], "TRUE")
-        self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
 
         fps_argv = zen[2]["argv"]
         self.assertIn("30 fps", fps_argv)
@@ -1652,8 +1690,129 @@ class WatchTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         res_argv = sb.events("zenity")[1]["argv"]
         self.assertIn("2560x1440 @ 240", res_argv)
-        self.assertEqual(res_argv[res_argv.index("2560x1440 @ 240") - 1], "TRUE")
-        self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
+        row_tokens = res_argv[res_argv.index("--print-column=2") + 1 :]
+        self.assertEqual(len(row_tokens), 6 * 4)
+        rows = [tuple(row_tokens[i : i + 4]) for i in range(0, len(row_tokens), 4)]
+        self.assertEqual(rows[-1], ("TRUE", "2560x1440 @ 240", "16:9", "custom"))
+        self.assertEqual(rows[0][0], "FALSE")
+
+    def test_aspect_ratio_screen_aspect_and_bars_helpers(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("dextro_watch_aspect", str(REPO / "bin" / "dextro-watch"))
+        spec = importlib.util.spec_from_loader("dextro_watch_aspect", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        # Preset aspect ratios + common extra geometries.
+        self.assertEqual(mod.aspect_ratio(1440, 900), "16:10")
+        self.assertEqual(mod.aspect_ratio(1280, 800), "16:10")
+        self.assertEqual(mod.aspect_ratio(1920, 1080), "16:9")
+        self.assertEqual(mod.aspect_ratio(1600, 900), "16:9")
+        self.assertEqual(mod.aspect_ratio(2400, 1080), "20:9")
+        self.assertEqual(mod.aspect_ratio(2560, 1440), "16:9")
+        self.assertEqual(mod.aspect_ratio(1920, 1200), "16:10")
+        self.assertEqual(mod.aspect_ratio(1024, 768), "4:3")
+        self.assertEqual(mod.aspect_ratio(3000, 2000), "3:2")
+        for bad_w, bad_h in ((0, 900), (1440, 0), (-1440, 900), (True, 900)):
+            with self.assertRaises(ValueError):
+                mod.aspect_ratio(bad_w, bad_h)
+
+        # screen_aspect() via env override (WxH and W:H), DRM sysfs, and default fallback.
+        with tempfile.TemporaryDirectory(prefix="dextro-drm-") as tmp:
+            drm = Path(tmp)
+            # Empty DRM dir falls back to 16:9.
+            self.assertEqual(mod.screen_aspect(env={}, drm_dir=drm), (16, 9))
+            self.assertEqual(mod.screen_aspect(env={}, drm_dir=drm / "missing"), (16, 9))
+
+            # Env overrides accept WxH and W:H, case-insensitive.
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "16:10"}, drm_dir=drm), (16, 10))
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "2560x1600"}, drm_dir=drm), (16, 10))
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "1920X1080"}, drm_dir=drm), (16, 9))
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "20:9"}, drm_dir=drm), (20, 9))
+
+            # Disconnected eDP and connected external HDMI/DP are ignored.
+            (drm / "card1-HDMI-A-1").mkdir()
+            (drm / "card1-HDMI-A-1" / "status").write_text("connected\n")
+            (drm / "card1-HDMI-A-1" / "modes").write_text("1024x768\n")
+            (drm / "card1-eDP-1").mkdir()
+            (drm / "card1-eDP-1" / "status").write_text("disconnected\n")
+            (drm / "card1-eDP-1" / "modes").write_text("2560x1600\n")
+            self.assertEqual(mod.screen_aspect(env={}, drm_dir=drm), (16, 9))
+
+            # Connected eDP panel uses its first mode.
+            (drm / "card1-eDP-1" / "status").write_text("connected\n")
+            (drm / "card1-eDP-1" / "modes").write_text("2560x1600\n1920x1080\n")
+            self.assertEqual(mod.screen_aspect(env={}, drm_dir=drm), (16, 10))
+
+            # Env override wins over connected DRM panel; invalid env falls through to DRM.
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "20:9"}, drm_dir=drm), (20, 9))
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "bogus"}, drm_dir=drm), (16, 10))
+            self.assertEqual(mod.screen_aspect(env={"DEXTRO_SCREEN_ASPECT": "0x1080"}, drm_dir=drm), (16, 10))
+
+            # Connected DSI panel is also recognized.
+            shutil.rmtree(drm / "card1-eDP-1")
+            (drm / "card0-DSI-1").mkdir()
+            (drm / "card0-DSI-1" / "status").write_text("connected\n")
+            (drm / "card0-DSI-1" / "modes").write_text("1280x800\n")
+            self.assertEqual(mod.screen_aspect(env={}, drm_dir=drm), (16, 10))
+
+        # Black-bar comparisons and note merging.
+        self.assertEqual(mod.aspect_bars(1920, 1080, (16, 9)), "")
+        self.assertEqual(mod.aspect_bars(1600, 900, (16, 9)), "")
+        self.assertEqual(mod.aspect_bars(1440, 900, (16, 9)), "bars sides")
+        self.assertEqual(mod.aspect_bars(1280, 800, (16, 9)), "bars sides")
+        self.assertEqual(mod.aspect_bars(2400, 1080, (16, 9)), "bars top/bottom")
+
+        self.assertEqual(mod.aspect_bars(1440, 900, (16, 10)), "")
+        self.assertEqual(mod.aspect_bars(1920, 1080, (16, 10)), "bars top/bottom")
+        self.assertEqual(mod.aspect_bars(2400, 1080, (16, 10)), "bars top/bottom")
+
+        self.assertEqual(mod.format_resolution_note(1920, 1080, "", (16, 9)), "")
+        self.assertEqual(mod.format_resolution_note(1440, 900, "default", (16, 9)), "bars sides, default")
+        self.assertEqual(mod.format_resolution_note(1440, 900, "default", (16, 10)), "default")
+        self.assertEqual(
+            mod.format_resolution_note(2400, 1080, "phone aspect", (16, 9)),
+            "bars top/bottom, phone aspect",
+        )
+
+    def test_resolution_dialog_adapts_bars_note_to_screen_aspect(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "cancel"],
+            }
+        )
+        sb.set_drm_panel("card1-eDP-1", "connected", "1920x1200\n1920x1080\n")
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res_argv = sb.events("zenity")[1]["argv"]
+        col_indices = [i for i, tok in enumerate(res_argv) if tok == "--column"]
+        self.assertEqual([res_argv[i + 1] for i in col_indices], ["", "Resolution", "Aspect", "Note"])
+        row_tokens = res_argv[res_argv.index("--print-column=2") + 1 :]
+        rows = [tuple(row_tokens[i : i + 4]) for i in range(0, len(row_tokens), 4)]
+        self.assertEqual(
+            rows,
+            [
+                ("TRUE", "1440x900 @ 240", "16:10", "default"),
+                ("FALSE", "1920x1080 @ 240", "16:9", "bars top/bottom"),
+                ("FALSE", "1600x900 @ 240", "16:9", "bars top/bottom"),
+                ("FALSE", "1280x800 @ 240", "16:10", ""),
+                ("FALSE", "2400x1080 @ 280", "20:9", "bars top/bottom, phone aspect"),
+            ],
+        )
+
+        # Env override wins over the 16:10 DRM panel.
+        (sb.dir / "zenity_calls").unlink(missing_ok=True)
+        res_env = sb.watch("--once", timeout=10, env_overrides={"DEXTRO_SCREEN_ASPECT": "20:9"})
+        self.assertEqual(res_env.returncode, 0, res_env.stderr)
+        env_argv = sb.events("zenity")[-1]["argv"]
+        env_tokens = env_argv[env_argv.index("--print-column=2") + 1 :]
+        env_rows = [tuple(env_tokens[i : i + 4]) for i in range(0, len(env_tokens), 4)]
+        self.assertEqual(env_rows[-1], ("FALSE", "2400x1080 @ 280", "20:9", "phone aspect"))
+        self.assertEqual(env_rows[1], ("FALSE", "1920x1080 @ 240", "16:9", "bars sides"))
 
     def test_parse_resolution_and_fps_choice_variants(self) -> None:
         import importlib.machinery
