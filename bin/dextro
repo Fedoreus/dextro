@@ -94,6 +94,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "height": 900,
         "dpi": 240,
         "max_fps": 60,
+        "fullscreen": False,
     },
     "wifi": {
         "adb_port": 5556,
@@ -137,7 +138,7 @@ ALLOWED_KEYS: dict[str, Any] = {
     "transport": None,
     "quality": None,
     "audio": None,
-    "display": {"width", "height", "dpi", "max_fps"},
+    "display": {"width", "height", "dpi", "max_fps", "fullscreen"},
     "wifi": {"adb_port", "host", "adaptive", "max_fps", "bitrate"},
     "dialog": {"skip", "last"},
 }
@@ -293,6 +294,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
     ):
         print(
             "dextro: invalid [display] settings (width, height, dpi, max_fps must be positive integers)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not isinstance(display.get("fullscreen"), bool):
+        print(
+            f"dextro: invalid [display].fullscreen {display.get('fullscreen')!r} (expected boolean)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -604,6 +611,8 @@ def format_status(
         # parts[2] is the transport token.
         if parts[2] == "wifi":
             parts.append(adapt_status_field(cfg))
+        if display.get("fullscreen"):
+            parts.append("fullscreen")
         if dialog_field is not None:
             parts.append(dialog_field)
         line = " ".join(parts)
@@ -1008,6 +1017,8 @@ def build_scrcpy_cmd(
         cmd.append("--print-fps")
     if not cfg["audio"]:
         cmd.append("--no-audio")
+    if cfg["display"]["fullscreen"]:
+        cmd.append("-f")
     if cfg["mode"] == "dex":
         display = cfg["display"]
         cmd.append(f"--new-display={display['width']}x{display['height']}/{display['dpi']}")
@@ -1592,6 +1603,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="WxH[@DPI]",
         help="Override DeX display resolution for this run without saving (e.g. 1920x1080@240 or 1920x1080).",
     )
+    fullscreen_group = parser.add_mutually_exclusive_group()
+    fullscreen_group.add_argument(
+        "--fullscreen",
+        dest="fullscreen",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Start scrcpy in fullscreen for this run without saving.",
+    )
+    fullscreen_group.add_argument(
+        "--windowed",
+        dest="fullscreen",
+        action="store_const",
+        const=False,
+        help="Start scrcpy windowed for this run, overriding a saved [display].fullscreen = true.",
+    )
     parser.add_argument(
         "--no-adaptive",
         action="store_true",
@@ -1623,6 +1650,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.resolution is not None:
         width, height, dpi = parse_resolution(args.resolution, cfg["display"]["dpi"])
         cfg["display"] = dict(cfg["display"], width=width, height=height, dpi=dpi)
+    if args.fullscreen is not None:
+        cfg["display"] = dict(cfg["display"], fullscreen=args.fullscreen)
     if args.no_adaptive:
         cfg["wifi"] = dict(cfg["wifi"], adaptive=False)
     validate_config(cfg)

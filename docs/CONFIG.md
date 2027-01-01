@@ -34,7 +34,7 @@ Dextro reads two TOML files (`dextro.toml` and `dextro.local.toml`) and merges C
 
 ### `[display]`
 
-Used by `mode = "dex"` only.
+Geometry (`width`, `height`, `dpi`) and `max_fps` apply to `mode = "dex"` only; `fullscreen` applies to both `dex` and `mirror`.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
@@ -42,6 +42,7 @@ Used by `mode = "dex"` only.
 | `height` | positive int | `900` | Virtual display height in pixels. |
 | `dpi` | positive int | `240` | Virtual display density. |
 | `max_fps` | positive int | `60` | Caps `--max-fps` for USB DeX without raising a lower quality profile (e.g. `fast` stays at 30). Ignored in mirror mode and on Wi-Fi. Saved by the USB dialog. |
+| `fullscreen` | `bool` | `false` | When `true`, passes `-f` (`--fullscreen`) to `scrcpy` for both `dex` and `mirror` (and keeps it on DeX-to-mirror fallback). |
 
 ### `[wifi]`
 
@@ -70,6 +71,8 @@ Used by `transport = "wifi"` only; ignored on USB.
 | `--transport {usb,wifi}` | Override `transport` for this run (also disables cross-transport fallback in `--status`). |
 | `--quality {fast,balanced,sharp}` | Override `quality` for this run. |
 | `--resolution WxH[@DPI]` | Override `[display]` `width`, `height`, and optional `dpi` (keeps configured `dpi` if omitted) for this run without writing `dextro.local.toml`. |
+| `--fullscreen` | Set `[display].fullscreen = true` for this run (passes `-f` to `scrcpy` in both `dex` and `mirror`) without writing `dextro.local.toml`. Mutually exclusive with `--windowed`. |
+| `--windowed` | Set `[display].fullscreen = false` for this run, overriding a saved `[display].fullscreen = true` without writing `dextro.local.toml`. Mutually exclusive with `--fullscreen`. |
 | `--no-adaptive` | Wi-Fi only: set `[wifi].adaptive = false` for this run, holding the ceiling tier statically and omitting `--print-fps`. |
 | `--status` | Print a one-line status (plus an optional `hint:` line when unusable) and exit `0` without launching `scrcpy`. |
 | `--print-cmd` | Print the shell-quoted `scrcpy` command line and exit `0` without launching or writing `dextro.local.toml`. |
@@ -81,13 +84,14 @@ When `--status` reports on Wi-Fi (a connected Wi-Fi phone or `--transport wifi`)
 - `adapt=wifi:<bitrate>/<fps>(ceil)` when `[wifi].adaptive` is `true` — shows the effective ceiling tier after clamping `[wifi].bitrate` and `[wifi].max_fps` to the ladder.
 - `adapt=wifi:<bitrate>/<fps>(static)` when `[wifi].adaptive` is `false` or `--no-adaptive` is passed.
 
-USB status lines omit `adapt=`.
+USB status lines omit `adapt=`. When `[display].fullscreen` is enabled (via config or `--fullscreen`), `--status` appends a `fullscreen` token.
 
 ## Verify
 
 ```bash
 dextro --status
 dextro --status --transport wifi
+dextro --print-cmd --fullscreen
 dextro --print-cmd --transport wifi
 dextro --print-cmd --transport wifi --no-adaptive
 ```

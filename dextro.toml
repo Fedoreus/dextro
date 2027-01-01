@@ -5,11 +5,12 @@ transport = "usb"     # "usb" | "wifi"
 quality = "balanced"  # "fast" | "balanced" | "sharp" (USB profile; Wi-Fi caps at [wifi])
 audio = false         # false passes --no-audio so sound stays on the phone
 
-[display]             # mode = "dex" only
+[display]             # geometry and max_fps are dex-only; fullscreen applies to both modes
 width = 1440          # virtual display width in px
 height = 900          # virtual display height in px
 dpi = 240             # virtual display density
 max_fps = 60          # USB DeX fps cap (ignored by mirror and Wi-Fi)
+fullscreen = false    # true passes -f to start scrcpy fullscreen (both dex and mirror)
 
 [wifi]                # transport = "wifi" only (ignored on USB)
 # host = "192.0.2.10"  # phone IP or host:port; auto-saved to dextro.local.toml on connect

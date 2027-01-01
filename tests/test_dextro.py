@@ -575,6 +575,63 @@ class ArgvTests(SandboxCase):
                 self.assertNotIn("Traceback", res.stderr)
                 self.assertTrue(res.stderr.startswith("dextro:"), res.stderr)
 
+    def test_fullscreen_default_off_for_dex_and_mirror(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        for mode in ("dex", "mirror"):
+            with self.subTest(mode=mode):
+                res = sb.dextro("--print-cmd", "--mode", mode)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertNotIn("-f", argv)
+                self.assertNotIn("--fullscreen", argv)
+
+    def test_fullscreen_config_and_local_precedence(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        sb.write("dextro.toml", "[display]\nfullscreen = true\n")
+        for mode in ("dex", "mirror"):
+            with self.subTest(case="config-true", mode=mode):
+                res = sb.dextro("--print-cmd", "--mode", mode)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertIn("-f", argv)
+                self.assertEqual(argv[-2:], ["-s", "R5GX4K1AB2CD"])
+
+        sb.write("dextro.local.toml", "[display]\nfullscreen = false\n")
+        res_local_off = sb.dextro("--print-cmd", "--mode", "dex")
+        self.assertEqual(res_local_off.returncode, 0, res_local_off.stderr)
+        self.assertNotIn("-f", shlex.split(res_local_off.stdout))
+
+        sb.write("dextro.toml", "[display]\nfullscreen = false\n")
+        sb.write("dextro.local.toml", "[display]\nfullscreen = true\n")
+        res_local_on = sb.dextro("--print-cmd", "--mode", "mirror")
+        self.assertEqual(res_local_on.returncode, 0, res_local_on.stderr)
+        self.assertIn("-f", shlex.split(res_local_on.stdout))
+
+    def test_fullscreen_and_windowed_cli_overrides(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        for mode in ("dex", "mirror"):
+            with self.subTest(flag="--fullscreen", mode=mode):
+                res = sb.dextro("--print-cmd", "--mode", mode, "--fullscreen")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertIn("-f", argv)
+                self.assertEqual(argv[-2:], ["-s", "R5GX4K1AB2CD"])
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+        local_text = "[display]\nfullscreen = true\n"
+        sb.write("dextro.local.toml", local_text)
+        for mode in ("dex", "mirror"):
+            with self.subTest(flag="--windowed", mode=mode):
+                res = sb.dextro("--print-cmd", "--mode", mode, "--windowed")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertNotIn("-f", argv)
+                self.assertNotIn("--fullscreen", argv)
+        self.assertEqual((sb.dir / "dextro.local.toml").read_text(), local_text)
+
+        both = sb.dextro("--print-cmd", "--fullscreen", "--windowed")
+        self.assertEqual(both.returncode, 2)
+
 
 class ConfigTests(SandboxCase):
     def run_with(self, toml: str | bytes, local: bool = False):
@@ -637,6 +694,8 @@ class ConfigTests(SandboxCase):
             "[display]\nmax_fps = 0\n",
             "[display]\nmax_fps = true\n",
             '[display]\nmax_fps = "60"\n',
+            '[display]\nfullscreen = "yes"\n',
+            "[display]\nfullscreen = 1\n",
             'wifi = "x"\n',
             "[wifi]\nadb_port = 70000\n",
             '[wifi]\nadb_port = "5555"\n',
@@ -742,6 +801,34 @@ class FallbackTests(SandboxCase):
         res = sb.dextro("--mode", "mirror")
         self.assertEqual(res.returncode, 3)
         self.assertEqual(len(sb.scrcpy_runs()), 1)
+
+    def test_fallback_relaunch_keeps_fullscreen_flag(self) -> None:
+        sb = self.sb([{"out": "ERROR: boom\n", "rc": 1}, {"out": "mirror up\n", "rc": 0}])
+        res = sb.dextro("--fullscreen")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        runs = sb.scrcpy_runs()
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(any(a.startswith("--new-display") for a in runs[0]))
+        self.assertIn("-f", runs[0])
+        self.assertFalse(any(a.startswith("--new-display") for a in runs[1]))
+        self.assertIn("-f", runs[1])
+
+        wifi_serial = "192.0.2.10:5555"
+        sb_wifi = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [{"out": "ERROR: boom\n", "rc": 1}, {"out": "mirror up\n", "rc": 0}],
+            }
+        )
+        sb_wifi.write("dextro.toml", "[display]\nfullscreen = true\n")
+        res_wifi = sb_wifi.dextro("--transport", "wifi", "--mode", "dex")
+        self.assertEqual(res_wifi.returncode, 0, res_wifi.stderr)
+        wifi_runs = sb_wifi.scrcpy_runs()
+        self.assertEqual(len(wifi_runs), 2)
+        self.assertTrue(any(a.startswith("--new-display") for a in wifi_runs[0]))
+        self.assertIn("-f", wifi_runs[0])
+        self.assertFalse(any(a.startswith("--new-display") for a in wifi_runs[1]))
+        self.assertIn("-f", wifi_runs[1])
 
 
 class WifiResolveTests(SandboxCase):
@@ -1150,6 +1237,42 @@ class StatusTests(SandboxCase):
             ],
         )
         self.assertEqual((sb.dir / "dextro.local.toml").read_text(), local_text)
+
+    def test_status_shows_fullscreen_token_when_enabled(self) -> None:
+        sb = self.sandbox(
+            {
+                "devices": [
+                    ["R5GX4K1AB2CD", "device", "usb:1-4 product:pa3qxxx model:SM_S938B"],
+                ]
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+
+        res_default = sb.dextro("--status")
+        self.assertEqual(res_default.returncode, 0, res_default.stderr)
+        self.assertNotIn("fullscreen", res_default.stdout)
+
+        res_flag = sb.dextro("--status", "--fullscreen")
+        self.assertEqual(res_flag.returncode, 0, res_flag.stderr)
+        self.assertEqual(
+            res_flag.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240 fullscreen",
+        )
+
+        sb.write("dextro.local.toml", "[display]\nfullscreen = true\n")
+        res_cfg = sb.dextro("--status")
+        self.assertEqual(res_cfg.returncode, 0, res_cfg.stderr)
+        self.assertEqual(
+            res_cfg.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240 fullscreen",
+        )
+
+        res_windowed = sb.dextro("--status", "--windowed")
+        self.assertEqual(res_windowed.returncode, 0, res_windowed.stderr)
+        self.assertEqual(
+            res_windowed.stdout.strip(),
+            "dextro: SM_S938B usb R5GX4K1AB2CD speed=480 quality=sharp mode=dex res=1440x900@240",
+        )
 
 
 class WatchTests(SandboxCase):
