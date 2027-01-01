@@ -1,0 +1,19 @@
+.dextro-fullscreen-pill {
+    background-color: rgba(24, 24, 28, 0.88);
+    color: #f4f4f6;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+    padding: 6px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.dextro-fullscreen-pill:hover {
+    background-color: rgba(46, 46, 54, 0.96);
+    border-color: rgba(255, 255, 255, 0.34);
+}
+
+.dextro-fullscreen-pill:active {
+    background-color: rgba(64, 64, 74, 0.98);
+}

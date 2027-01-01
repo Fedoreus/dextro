@@ -69,6 +69,16 @@ The `[wifi]` table applies only when `transport = "wifi"` (USB ignores it):
 | `max_fps` | `30` | Ceiling frame rate over Wi-Fi (clamped to the tier ladder; saved by the Wi-Fi dialog) |
 | `bitrate` | `"16M"` | Ceiling bitrate over Wi-Fi (values below `2.5M`/`15` clamp to the lowest tier with a warning) |
 
+### Optional GNOME Shell fullscreen pill
+
+Alongside `scrcpy`'s built-in `F11` / `Super+F` shortcut, I ship a small GNOME Shell 51 extension under `extensions/dextro-fullscreen@local/`. When a `scrcpy` window is focused and windowed, it shows a small top-center `Fullscreen` pill (auto-hides after a few seconds and re-appears when the pointer moves to the top-center); when `scrcpy` is fullscreen, moving the pointer into a `300×60` px top-center hit area reveals an `Exit fullscreen` pill above the window without stealing keyboard focus and hides it ~1.5 seconds after the pointer leaves.
+
+```bash
+./extensions/install-extension.sh
+```
+
+On GNOME 45+ (Wayland), a newly installed extension is only discovered by GNOME Shell after one re-login; after logging back in, run `gnome-extensions enable dextro-fullscreen@local` if the installer printed that reminder. `F11` and `Super+F` keep working untouched.
+
 ## What Dextro does on the phone
 
 - In DeX mode, keeps the phone awake over USB (`--stay-awake`) and raises the screen-off timeout to 10 minutes (`--screen-off-timeout=600`) so the virtual display does not sleep after 30 seconds; over battery Wi-Fi, Dextro notes on stderr that `--stay-awake` is USB-only and relies on `--screen-off-timeout=600`. `scrcpy-server` restores the phone's own timeout settings on exit, even if I pull the USB cable. None of these flags are passed in mirror mode.
@@ -120,6 +130,7 @@ To change quality profiles, Wi-Fi adaptive tiers, dialog presets, or runtime fil
 
 ```bash
 ./packaging/tar/uninstall.sh          # pass --prefix DIR if you installed elsewhere
+./extensions/uninstall-extension.sh   # optional: disable and remove the GNOME Shell fullscreen pill
 ```
 
 This stops and removes `dextro-watch.service` and deletes `dextro` and `dextro-watch`, leaving `dextro.local.toml` in place.

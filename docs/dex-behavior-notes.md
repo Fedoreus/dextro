@@ -260,3 +260,36 @@ runs if the USB cable is pulled or the host exits abruptly.
   (`exported=false`).
 - `system font_scale`, `secure navigation_mode`: global phone UI settings that
   leak onto Display 0 and have no benefit for the virtual display.
+
+## Wallpaper cannot be applied on the `--new-display` DeX desktop
+
+Choosing a wallpaper in DeX (Settings → Wallpaper and style, or long-press the desktop → Gallery) ends in a picker that cannot apply anything to the virtual display. `logcat` during the attempt shows `SemWallpaperManagerService.getDisplayId` throwing `IllegalStateException: no external display attached` for the scrcpy display (type `TYPE_VIRTUAL`) — the Samsung wallpaper service only tracks real external displays (HDMI / DeX over DisplayPort), so it never creates a wallpaper surface for the virtual display.
+
+Tried and no change: without `--vd-desktop-mode`, with `--no-vd-system-decorations`, `320` dpi, `--display-ime-policy=local`. This is a Samsung DeX limitation for virtual displays, not a scrcpy flag; the DeX desktop keeps its default background.
+
+### Multitask button opens a desktop switcher that cannot be dismissed
+
+Clicking the taskbar multitask/Recents button (`|||`) on the `--new-display=1440x900/240 --vd-desktop-mode` DeX desktop (probed on displays `137` and `138` via `bin/dextro --transport usb --mode dex`) opens `com.sec.android.app.launcher/com.android.quickstep.RecentsActivity` showing the desktop switcher card (`Desktop 80` / `No open windows`). Because `--vd-desktop-mode` sets the virtual display's `DefaultTaskDisplayArea` to `WINDOWING_MODE_FREEFORM` (`5`), `TaskLaunchParamsModifier` launches `RecentsActivity` as an orphan freeform task (`Rect(402, 54 - 1170, 790)`) outside the active desk, and `ShellDesktopMode` rejects it as illegal state:
+
+```text
+dumpsys window (display 137):
+  mCurrentFocus=Window{dbe6461 u0 com.sec.android.app.launcher/com.android.quickstep.RecentsActivity}
+  mFocusedApp=ActivityRecord{89777445 u0 com.sec.android.app.launcher/com.android.quickstep.RecentsActivity t5413}
+
+dumpsys activity activities:
+  * Task{6eb5708 #5413 type=recents A=10158:com.sec.android.app.launcher.task.recents U=0 visible=true visibleRequested=true mode=freeform translucent=false sz=1}
+    mBounds=Rect(402, 54 - 1170, 790) ... mWindowingMode=freeform mActivityType=recents
+
+logcat:
+  ActivityTaskManager: TaskLaunchParamsModifier: phase=3 task=Task{6eb5708 #5413 type=recents ...} display-id=137 task-display-area-windowing-mode=5 ... inherit-from-task=freeform inherit-bounds=Rect(402, 54 - 1170, 790)
+  E ShellDesktopMode: DesktopTaskChangeListener: A seemingly 'desktop' task launched outside a desk, will not add it to the repository. This is illegal state, please file a bug.
+```
+
+Dismissal attempts on the live DeX display (`id=138`, `Task #5418`):
+
+- **Tap multitask button again** (`52, 872`), **`KEYCODE_BACK` (`4`)** (also what `scrcpy` sends on right-click), and **taskbar Back** (`155, 872`): HoneySpace runs `DesktopTasksController.activateDesk`, which shifts focus to `SecondaryLauncher` and bounces straight back to `RecentsActivity` 1 ms later; the top bar vanishes and the card stays stuck on screen (`Task #5418` remains `hidden=0`).
+- **Tap empty desktop** (`1300, 400`, outside `Rect(402, 54 - 1170, 790)`), **`KEYCODE_HOME` (`3`)**, and **taskbar Home** (`104, 872`): focus moves to `SecondaryLauncher`, but `RecentsActivity` is never hidden, paused, or stopped (`HoneySpace.OverviewEventHandler: isOverviewResumed[138]=true`, SurfaceFlinger keeps `Task #5418` visible).
+- **`KEYCODE_ESCAPE` (`111`)**: no effect; focus stays on `RecentsActivity`.
+- **Open another app** (`com.android.settings/.Settings` on display `138`): the only action that triggers `ActivityRecord.makeInvisible`, `RecentsActivity.onPause()` / `onStop()`, and SurfaceFlinger hiding `Task #5418` (`hidden 0 -> 1`).
+
+**Outcome:** Android 17 / One UI 9 `ShellDesktopMode` + HoneySpace bug on desktop-first virtual displays, not a `bin/dextro` flag bug. I leave `bin/dextro` unchanged because `--vd-desktop-mode` is required for freeform desktop windowing (ADR-013); **workaround:** open or tap another app to dismiss the switcher.

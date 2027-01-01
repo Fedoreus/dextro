@@ -1,0 +1,7 @@
+{
+  "uuid": "dextro-fullscreen@local",
+  "name": "Dextro Fullscreen",
+  "description": "Top-center Fullscreen and hover-reveal Exit fullscreen pill for scrcpy windows.",
+  "shell-version": ["51"],
+  "version": 1
+}
