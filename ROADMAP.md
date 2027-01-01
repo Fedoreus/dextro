@@ -17,7 +17,7 @@ Each phase has a definition of done (DoD).
 
 - [x] Install scrcpy 5.2 from Flatpak (`flatpak install flatpark com.genymobile.scrcpy`, system install; `flatpark` is the filtered system remote on my image).
 - [x] `adb devices -l` shows the S25 Ultra over USB with `authorized` (`R5GX4K1AB2CD`, `usb:1-4`, 480 Mbps). Route to it is written down in `docs/usb-bringup.md` (kargs `pci=realloc pcie_port_pm=off`, BIOS Thunderbolt Security = No Security, Flatpak `--device=all`, phone reboot).
-- [x] Wi-Fi link as the working transport for now: paired with `adb pair 192.168.1.50:5554` and connected `192.168.1.50:5555` (`adb devices -l` → `SM_S938B`).
+- [x] Wi-Fi link as the working transport for now: paired with `adb pair 192.0.2.10:5554` and connected `192.0.2.10:5555` (`adb devices -l` → `SM_S938B`).
 - [x] 20-second H.265 mirror run with `--no-audio --video-codec=h265 --video-bit-rate=40M --max-fps=60`: server pushed, window opened, no errors.
 - [ ] 60-second USB run with fps and dropped frames recorded (USB link is up; numbers still owed).
 - DoD: log pasted in the card; dropped frames and resolution recorded. (Wi-Fi and USB links verified; numbers pending.)
@@ -26,7 +26,7 @@ Each phase has a definition of done (DoD).
 
 - [x] Read LinDEX source (`src/dex.rs`): it does nothing more than pass `--new-display=WxH/DPI` to scrcpy; no separate binary or launcher command needed.
 - [x] Reproduced by hand on the S25 Ultra (SM-S938B, Android 17, One UI 90000):
-  `scrcpy --no-audio --video-codec=h265 --video-bit-rate=80M --max-fps=60 --new-display=1440x900/240 -s 192.168.1.50:5555`
+  `scrcpy --no-audio --video-codec=h265 --video-bit-rate=80M --max-fps=60 --new-display=1440x900/240 -s 192.0.2.10:5555`
   → `[server] INFO: New display: 1440x900/240 (id=30)` and focused window `com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher` (Samsung DeX launcher) on display 30.
 - [x] No LinDEX binary needed: the wrapper calls scrcpy with the same flags (ADR-007).
 - DoD: a working command line (or a recorded failure with the error text). — met.
@@ -40,7 +40,7 @@ Each phase has a definition of done (DoD).
   - `sharp` → H.265, 80 Mbit/s, native resolution, 60 fps
 - [x] `mode = "dex"` → virtual display of `display.width`×`display.height` at `display.dpi`; on failure, re-run as `mode = "mirror"` and say so in the log.
 - [x] `audio = false` → always `--no-audio` unless set true.
-- DoD: `dex` and `mirror` verified live over Wi-Fi (`192.168.1.50:5555`); fallback path verified in simulation; USB transport waits for a working data cable.
+- DoD: `dex` and `mirror` verified live over Wi-Fi (`192.0.2.10:5555`); fallback path verified in simulation; USB transport waits for a working data cable.
 
 ## Phase 4 — Plug-in dialog
 
@@ -98,4 +98,17 @@ Each phase has a definition of done (DoD).
 - [x] `tar.gz` + `install.sh` / `uninstall.sh`: copies `bin/`, the user unit into `~/.config/systemd/user`, sets the Flatpak `--device=all` override, prints the three host notes; `packaging/build-tarball.sh` builds `dist/dextro-<version>.tar.gz`.
 - [x] AppImage recipe skeleton (`packaging/appimage/`): bundles the wrapper only, expects `scrcpy` + `adb` on the host (not built here; `appimagetool` is missing).
 - [x] Flatpak note (`packaging/flatpak/README.md`) explaining why a nested Flatpak scrcpy is not possible and what a native manifest would need (not built here).
+- [x] Release checksums (`packaging/build-checksums.sh`): generates sorted `dist/SHA256SUMS` covering the current version's tarball and AppImage, failing loudly if either asset is missing.
 - DoD: `packaging/build-tarball.sh` produces `dist/dextro-*.tar.gz` and all shell scripts pass `bash -n`; live `install.sh` on a clean shell and GitHub release `v0.2.0` still pending.
+
+## Release checklist
+
+Before tagging and publishing a release:
+
+- [ ] Run the test suite (`python3 -m unittest discover -s tests`) and `bash -n` on all scripts under `packaging/`.
+- [ ] Tag the release commit (`vX.Y.Z`) and build the release assets from the repo root:
+  - `./packaging/build-tarball.sh` → `dist/dextro-vX.Y.Z.tar.gz`
+  - `./packaging/appimage/build-appimage.sh` → `dist/Dextro-vX.Y.Z-x86_64.AppImage`
+  - `./packaging/build-checksums.sh` → `dist/SHA256SUMS`
+- [ ] Verify the checksum file locally (`(cd dist && sha256sum -c SHA256SUMS)`).
+- [ ] Attach `dextro-vX.Y.Z.tar.gz`, `Dextro-vX.Y.Z-x86_64.AppImage`, and `SHA256SUMS` to the GitHub release page.

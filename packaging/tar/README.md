@@ -19,3 +19,13 @@ To remove Dextro (keeping `dextro.local.toml`):
 ```bash
 ./packaging/tar/uninstall.sh
 ```
+
+## Building
+
+From the repo root, I build the tarball and generate `dist/SHA256SUMS` once
+both the tarball and AppImage for the current version are in `dist/`:
+
+```bash
+./packaging/build-tarball.sh
+./packaging/build-checksums.sh
+```

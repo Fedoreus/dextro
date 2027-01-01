@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Remove installed Dextro binaries, desktop entry, icon, and user systemd service.
-# Leaves dextro.local.toml in place.
+# Remove installed Dextro files and user service; keep dextro.local.toml.
 set -euo pipefail
 
 PREFIX="${HOME}/.local"

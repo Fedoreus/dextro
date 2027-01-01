@@ -11,27 +11,27 @@ enumerate the phone on this laptop. Every run goes through the wrapper, not raw
   after each run confirmed nothing was left behind (`error: com.genymobile.scrcpy is not running`).
 - Logs captured through a pseudo-terminal so `scrcpy`'s stdout is line-buffered
   instead of lost in a block buffer when the process is stopped.
-- The phone address in `dextro.local.toml` moved from `192.168.1.50:5555` to
-  `192.168.1.50:5555` on the first run, when the wrapper reconnected over mDNS
-  and saved the live port. All six runs used `192.168.1.50:5555`.
+- The phone address in `dextro.local.toml` moved from `192.0.2.10:5555` to
+  `192.0.2.10:5555` on the first run, when the wrapper reconnected over mDNS
+  and saved the live port. All six runs used `192.0.2.10:5555`.
 
 ## Results
 
 | mode | quality | video / fps | argv (from `--print-cmd`) | decode + texture | WARN / ERROR | frames rendered / dropped |
 |---|---|---|---|---|---|---|
-| mirror | fast | h265 16M / 30 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=16M --max-fps=30 --no-audio -s 192.168.1.50:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | 1 WARN: window icon unsupported on this compositor | not printed |
-| mirror | balanced | h265 40M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=40M --max-fps=60 --no-audio -s 192.168.1.50:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | same 1 WARN | not printed |
-| mirror | sharp | h265 80M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=80M --max-fps=60 --no-audio -s 192.168.1.50:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | same 1 WARN | not printed |
-| dex | fast | h265 16M / 30 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=16M --max-fps=30 --no-audio --new-display=1440x900/240 -s 192.168.1.50:5555` | `New display: 1440x900/240 (id=39)`; decoder/texture lines not seen (see below) | same 1 WARN | not printed |
-| dex | balanced | h265 40M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=40M --max-fps=60 --no-audio --new-display=1440x900/240 -s 192.168.1.50:5555` | `New display: 1440x900/240 (id=40)`; same caveat | same 1 WARN | not printed |
-| dex | sharp | h265 80M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=80M --max-fps=60 --no-audio --new-display=1440x900/240 -s 192.168.1.50:5555` | `New display: 1440x900/240 (id=41)`; same caveat | same 1 WARN | not printed |
+| mirror | fast | h265 16M / 30 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=16M --max-fps=30 --no-audio -s 192.0.2.10:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | 1 WARN: window icon unsupported on this compositor | not printed |
+| mirror | balanced | h265 40M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=40M --max-fps=60 --no-audio -s 192.0.2.10:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | same 1 WARN | not printed |
+| mirror | sharp | h265 80M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=80M --max-fps=60 --no-audio -s 192.0.2.10:5555` | `Video decoding: vaapi`, `Texture (VA-API): 1080x2340` | same 1 WARN | not printed |
+| dex | fast | h265 16M / 30 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=16M --max-fps=30 --no-audio --new-display=1440x900/240 -s 192.0.2.10:5555` | `New display: 1440x900/240 (id=39)`; decoder/texture lines not seen (see below) | same 1 WARN | not printed |
+| dex | balanced | h265 40M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=40M --max-fps=60 --no-audio --new-display=1440x900/240 -s 192.0.2.10:5555` | `New display: 1440x900/240 (id=40)`; same caveat | same 1 WARN | not printed |
+| dex | sharp | h265 80M / 60 | `flatpak run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=80M --max-fps=60 --no-audio --new-display=1440x900/240 -s 192.0.2.10:5555` | `New display: 1440x900/240 (id=41)`; same caveat | same 1 WARN | not printed |
 
 Full log of a mirror run (identical except the argv values for the other runs):
 
 ```
 scrcpy 5.2 <https://github.com/Genymobile/scrcpy>
 INFO: ADB device found:
-INFO:     --> (tcpip)  192.168.1.50:5555             device  SM_S938B
+INFO:     --> (tcpip)  192.0.2.10:5555             device  SM_S938B
 INFO:         (tcpip)  adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp            device  SM_S938B
 /app/extra/scrcpy/scrcpy-server: 1 file pushed, 0 skipped. 110.3 MB/s (734678 bytes in 0.006s)
 [server] INFO: Device: [samsung] samsung SM-S938B (Android 17)

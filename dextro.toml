@@ -1,16 +1,21 @@
-# Dextro settings. I keep this file short on purpose: three choices,
-# everything else the wrapper derives (see docs/decisions.md, ADR-005).
+# Dextro settings (see docs/CONFIG.md). Machine overrides live in dextro.local.toml.
 
-mode = "dex"          # "dex" | "mirror"
+mode = "dex"          # "dex" (virtual display) | "mirror" (phone screen)
 transport = "usb"     # "usb" | "wifi"
-quality = "balanced"  # "fast" | "balanced" | "sharp" (measured: docs/measurements-motion.md)
-audio = false         # false keeps sound on the phone
+quality = "balanced"  # "fast" | "balanced" | "sharp" (USB profile; Wi-Fi caps at [wifi])
+audio = false         # false passes --no-audio so sound stays on the phone
 
-[display]             # used by mode = "dex"
-width = 1440
-height = 900
-dpi = 240
+[display]             # mode = "dex" only
+width = 1440          # virtual display width in px
+height = 900          # virtual display height in px
+dpi = 240             # virtual display density
+max_fps = 60          # USB DeX fps cap (ignored by mirror and Wi-Fi)
 
-[wifi]                # used by transport = "wifi"
-# The phone's IP is written to dextro.local.toml on the first successful connect.
-adb_port = 5556
+[wifi]                # transport = "wifi" only (ignored on USB)
+# host = "192.0.2.10"  # phone IP or host:port; auto-saved to dextro.local.toml on connect
+adb_port = 5556       # default ADB TCP port when host omits one
+adaptive = true       # step bitrate/fps along the Wi-Fi tier ladder (ADR-018)
+max_fps = 30          # Wi-Fi ceiling fps (clamped to the tier ladder)
+bitrate = "16M"       # Wi-Fi ceiling bitrate ("16M", "8M", "4M", "2.5M")
+
+# Legacy [dialog] keys (skip, last) are accepted for compatibility and ignored by dextro-watch.

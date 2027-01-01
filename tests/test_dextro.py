@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for bin/dextro and bin/dextro-watch.
-
-Nothing here touches the real phone, the real scrcpy or a real dialog: every
-test copies the scripts into a throw-away tree and puts stub `adb`, `flatpak`
-and `zenity` programs first on PATH. Run with:
-
-    python3 -m unittest discover -s tests -v
-"""
+"""Stubbed tests for bin/dextro and bin/dextro-watch (no real phone, scrcpy, or zenity)."""
 
 from __future__ import annotations
 
@@ -21,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -150,6 +144,13 @@ if args[:1] == ["run"]:
     step = scen[min(n, len(scen) - 1)]
     sys.stdout.write(step.get("out", ""))
     sys.stdout.flush()
+    for item in step.get("lines", []):
+        delay, text = item[0], item[1]
+        stream = sys.stderr if len(item) > 2 and item[2] == "stderr" else sys.stdout
+        if delay:
+            time.sleep(delay)
+        stream.write(text)
+        stream.flush()
     time.sleep(step.get("sleep", 0))
     sys.exit(step.get("rc", 0))
 '''
@@ -189,6 +190,18 @@ spec = importlib.util.spec_from_loader("dextro_mod", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 mod.DEX_FAIL_WINDOW_SECS = window
+sys.exit(mod.main(sys.argv[3:]))
+'''
+
+ADAPT_RUNNER = r'''
+import importlib.machinery, importlib.util, json, sys
+path, overrides = sys.argv[1], json.loads(sys.argv[2])
+loader = importlib.machinery.SourceFileLoader("dextro_mod", path)
+spec = importlib.util.spec_from_loader("dextro_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+for name, value in overrides.items():
+    setattr(mod, name, value)
 sys.exit(mod.main(sys.argv[3:]))
 '''
 
@@ -397,7 +410,7 @@ class ArgvTests(SandboxCase):
             ("mirror", "wifi", 37),
         ):
             with self.subTest(mode=mode, transport=transport, sdk=sdk):
-                serial = "192.168.1.50:5555" if transport == "wifi" else "R5GX4K1AB2CD"
+                serial = "192.0.2.10:5555" if transport == "wifi" else "R5GX4K1AB2CD"
                 sb = self.sandbox({"devices": [[serial, "device"]], "sdk": sdk})
                 res = sb.dextro("--print-cmd", "--mode", mode, "--transport", transport)
                 self.assertEqual(res.returncode, 0, res.stderr)
@@ -405,7 +418,7 @@ class ArgvTests(SandboxCase):
                 self.assertNotIn("--no-vd-system-decorations", argv)
 
     def test_wifi_dex_logs_stay_awake_usb_only_note(self) -> None:
-        wifi_serial = "192.168.1.50:5555"
+        wifi_serial = "192.0.2.10:5555"
         sb = self.sandbox(
             {
                 "devices": [[wifi_serial, "device"], ["R5GX4K1AB2CD", "device"]],
@@ -413,7 +426,6 @@ class ArgvTests(SandboxCase):
             }
         )
 
-        # --print-cmd over Wi-Fi in DeX mode logs one stderr note and keeps stdout clean.
         res_print = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "dex")
         self.assertEqual(res_print.returncode, 0, res_print.stderr)
         self.assertIn("--stay-awake", shlex.split(res_print.stdout))
@@ -422,14 +434,12 @@ class ArgvTests(SandboxCase):
         self.assertEqual(len(err_lines), 1, res_print.stderr)
         self.assertIn("--stay-awake is USB-only", err_lines[0])
 
-        # Actual launch over Wi-Fi in DeX mode logs the same note once.
         res_run = sb.dextro("--transport", "wifi", "--mode", "dex")
         self.assertEqual(res_run.returncode, 0, res_run.stderr)
         run_err = [line for line in res_run.stderr.splitlines() if line.strip()]
         self.assertEqual(len(run_err), 1, res_run.stderr)
         self.assertIn("--stay-awake is USB-only", run_err[0])
 
-        # USB DeX and Wi-Fi mirror do not emit the Wi-Fi stay-awake note.
         res_usb = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex")
         self.assertEqual(res_usb.stderr.strip(), "")
         res_mirror = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "mirror")
@@ -506,6 +516,33 @@ class ArgvTests(SandboxCase):
         self.assertIn("--new-display=1920x1080/280", shlex.split(res.stdout))
         self.assertFalse((sb.dir / "dextro.local.toml").exists())
 
+    def test_display_max_fps_caps_usb_dex_without_affecting_mirror_or_fast(self) -> None:
+        sb = self.sandbox({"devices": [["R5GX4K1AB2CD", "device"]]})
+        sb.write("dextro.local.toml", "[display]\nmax_fps = 30\n")
+
+        res_dex = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(res_dex.returncode, 0, res_dex.stderr)
+        self.assertIn("--max-fps=30", shlex.split(res_dex.stdout))
+
+        res_override = sb.dextro(
+            "--print-cmd", "--transport", "usb", "--mode", "dex", "--resolution", "1920x1080@240"
+        )
+        self.assertEqual(res_override.returncode, 0, res_override.stderr)
+        argv_override = shlex.split(res_override.stdout)
+        self.assertIn("--new-display=1920x1080/240", argv_override)
+        self.assertIn("--max-fps=30", argv_override)
+
+        res_mirror = sb.dextro(
+            "--print-cmd", "--transport", "usb", "--mode", "mirror", "--quality", "sharp"
+        )
+        self.assertEqual(res_mirror.returncode, 0, res_mirror.stderr)
+        self.assertIn("--max-fps=60", shlex.split(res_mirror.stdout))
+
+        sb.write("dextro.local.toml", "[display]\nmax_fps = 60\n")
+        res_fast = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex", "--quality", "fast")
+        self.assertEqual(res_fast.returncode, 0, res_fast.stderr)
+        self.assertIn("--max-fps=30", shlex.split(res_fast.stdout))
+
     def test_resolution_flag_invalid_exits_2(self) -> None:
         sb = self.sandbox()
         for bad in ("bad", "1920", "0x1080@240", "1920x0", "1920x1080@0", "1920x1080/240", "1920x1080@"):
@@ -574,11 +611,20 @@ class ConfigTests(SandboxCase):
             "[display]\ndpi = 0\n",
             "[display]\nwidth = 1440.5\n",
             "[display]\nheight = true\n",
+            "[display]\nmax_fps = 0\n",
+            "[display]\nmax_fps = true\n",
+            '[display]\nmax_fps = "60"\n',
             'wifi = "x"\n',
             "[wifi]\nadb_port = 70000\n",
             '[wifi]\nadb_port = "5555"\n',
             "[wifi]\nhost = 12\n",
             '[wifi]\nhost = "  "\n',
+            '[wifi]\nadaptive = "yes"\n',
+            "[wifi]\nmax_fps = 0\n",
+            "[wifi]\nmax_fps = true\n",
+            "[wifi]\nbitrate = 16\n",
+            '[wifi]\nbitrate = "0M"\n',
+            '[wifi]\nbitrate = "fast"\n',
             'dialog = "skip"\n',
             '[dialog]\nskip = "yes"\n',
             '[dialog]\nlast = "cast"\n',
@@ -634,7 +680,6 @@ class FallbackTests(SandboxCase):
         self.assertNotIn("falling back", res.stderr)
 
     def test_new_display_split_across_reads_is_seen(self) -> None:
-        # The marker is split by a 0.4 s pause in the stub's stdout.
         sb = self.sb([{"out": "INFO: New dis", "sleep": 0, "rc": 0}])
         script = sb.stubs / "flatpak"
         text = script.read_text().replace(
@@ -688,10 +733,10 @@ class WifiResolveTests(SandboxCase):
 
     def test_saved_wifi_host_refused_explains_port_rotation(self) -> None:
         sb = self.sandbox({"devices": []})
-        sb.write("dextro.local.toml", '[wifi]\nhost = "192.168.1.50"\nadb_port = 5555\n')
+        sb.write("dextro.local.toml", '[wifi]\nhost = "192.0.2.10"\nadb_port = 5555\n')
         res = sb.dextro("--transport", "wifi", "--mode", "mirror")
         self.assertEqual(res.returncode, 2)
-        self.assertIn("192.168.1.50:5555", res.stderr)
+        self.assertIn("192.0.2.10:5555", res.stderr)
         self.assertIn("rotated", res.stderr)
         self.assertEqual(sb.scrcpy_runs(), [])
 
@@ -744,7 +789,7 @@ class StatusTests(SandboxCase):
         sb = self.sandbox(
             {
                 "devices": [
-                    ["192.168.1.50:5555", "device", "product:pa3qxxx model:SM_S938B"],
+                    ["192.0.2.10:5555", "device", "product:pa3qxxx model:SM_S938B"],
                 ]
             }
         )
@@ -752,7 +797,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
+            "dextro: SM_S938B wifi 192.0.2.10:5555 quality=sharp mode=dex res=1440x900@240 adapt=wifi:16M/30(ceil)",
         )
         self.assertNotIn("hint:", res.stdout)
         self.assertEqual(sb.events("flatpak"), [])
@@ -828,7 +873,7 @@ class StatusTests(SandboxCase):
         sb = self.sandbox(
             {
                 "devices": [
-                    ["192.168.1.50:5555", "device", "product:pa3qxxx model:SM_S938B"],
+                    ["192.0.2.10:5555", "device", "product:pa3qxxx model:SM_S938B"],
                 ],
                 "flatpak_permissions": "[Context]\nshared=ipc;network;\ndevices=dri;\n",
             }
@@ -837,7 +882,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
+            "dextro: SM_S938B wifi 192.0.2.10:5555 quality=sharp mode=dex res=1440x900@240 adapt=wifi:16M/30(ceil)",
         )
         self.assertNotIn("hint:", res.stdout)
         self.assertEqual(sb.events("flatpak"), [])
@@ -959,7 +1004,7 @@ class StatusTests(SandboxCase):
         sb = self.sandbox(
             {
                 "devices": [
-                    ["192.168.1.50:5555", "device", "product:pa3qxxx model:SM_S938B"],
+                    ["192.0.2.10:5555", "device", "product:pa3qxxx model:SM_S938B"],
                 ]
             }
         )
@@ -968,7 +1013,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(
             res.stdout.strip(),
-            "dextro: SM_S938B wifi 192.168.1.50:5555 quality=sharp mode=dex res=1440x900@240",
+            "dextro: SM_S938B wifi 192.0.2.10:5555 quality=sharp mode=dex res=1440x900@240 adapt=wifi:16M/30(ceil)",
         )
         self.assertNotIn("hint:", res.stdout)
 
@@ -1009,7 +1054,7 @@ class StatusTests(SandboxCase):
         self.assertEqual(
             res.stdout.splitlines(),
             [
-                "dextro: none wifi - quality=sharp mode=dex res=1440x900@240",
+                "dextro: none wifi - quality=sharp mode=dex res=1440x900@240 adapt=wifi:16M/30(ceil)",
                 "hint: no Wi-Fi device (enable Wireless debugging on the phone and pair once with adb pair)",
             ],
         )
@@ -1097,7 +1142,7 @@ class WatchTests(SandboxCase):
         sb = self.sandbox(
             {
                 "track": [["frame_split", ["R5GX4K1AB2CD"]], ["sleep", 5]],
-                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240", "60 fps"],
             }
         )
         sb.stub_dextro()
@@ -1106,10 +1151,10 @@ class WatchTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertLess(time.monotonic() - start, 4, "--once must not wait for adb to end")
         zen = sb.events("zenity")
-        self.assertEqual(len(zen), 2)
+        self.assertEqual(len(zen), 3)
         argv = zen[0]["argv"]
-        self.assertIn("--width=320", argv)
-        self.assertIn("--height=200", argv)
+        self.assertIn("--width=340", argv)
+        self.assertIn("--height=300", argv)
         self.assertIn("--title", argv)
         self.assertEqual(argv[argv.index("--title") + 1], "Dextro")
         self.assertIn("--ok-label=Start", argv)
@@ -1122,11 +1167,11 @@ class WatchTests(SandboxCase):
         self.assertFalse(any("Always run last choice" in tok or "skip this dialog" in tok for tok in argv))
         self.assertFalse(any("[ ]" in tok for tok in argv))
         res_argv = zen[1]["argv"]
-        self.assertIn("--width=360", res_argv)
-        self.assertIn("--height=300", res_argv)
+        self.assertIn("--width=420", res_argv)
+        self.assertIn("--height=320", res_argv)
         self.assertIn("--title", res_argv)
         self.assertEqual(res_argv[res_argv.index("--title") + 1], "Dextro")
-        self.assertIn("--ok-label=Start", res_argv)
+        self.assertIn("--ok-label=Next", res_argv)
         self.assertIn("--cancel-label=Dismiss", res_argv)
         self.assertIn("--print-column=2", res_argv)
         self.assertIn("Note", res_argv)
@@ -1141,6 +1186,14 @@ class WatchTests(SandboxCase):
             self.assertIn(preset, res_argv)
         idx = res_argv.index("1440x900 @ 240")
         self.assertEqual(res_argv[idx - 1], "TRUE")
+        fps_argv = zen[2]["argv"]
+        self.assertIn("--ok-label=Start", fps_argv)
+        self.assertIn("--cancel-label=Dismiss", fps_argv)
+        self.assertIn("Choose DeX frame rate (SM-S938B, USB)", fps_argv)
+        self.assertIn("30 fps", fps_argv)
+        self.assertIn("60 fps", fps_argv)
+        self.assertEqual(fps_argv[fps_argv.index("60 fps") - 1], "TRUE")
+        self.assertEqual(fps_argv[fps_argv.index("30 fps") - 1], "FALSE")
         rows = self.events_of(sb, "dextro", wait=3)
         self.assertEqual(rows[0]["argv"], ["--mode", "dex", "--transport", "usb"])
 
@@ -1178,7 +1231,7 @@ class WatchTests(SandboxCase):
     def test_wifi_serial_launches_with_wifi_transport(self) -> None:
         sb = self.sandbox(
             {
-                "track": [["frame", ["192.168.1.50:5555"]]],
+                "track": [["frame", ["192.0.2.10:5555"]]],
                 "zenity": "Mirror phone screen",
             }
         )
@@ -1286,7 +1339,7 @@ class WatchTests(SandboxCase):
                 "zenity": "Mirror phone screen",
             }
         )
-        original = '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n'
+        original = '[wifi]\nhost = "192.0.2.10"\nadb_port = 5556\n'
         sb.write("dextro.local.toml", original)
         sb.stub_dextro()
         res = sb.watch("--once", timeout=10)
@@ -1307,13 +1360,13 @@ class WatchTests(SandboxCase):
         sb = self.sandbox(
             {
                 "track": [["frame", ["R5GX4K1AB2CD"]]],
-                "zenity": ["DeX desktop on this screen", "2400x1080 @ 280"],
+                "zenity": ["DeX desktop on this screen", "2400x1080 @ 280", "30 fps"],
                 "devices": [["R5GX4K1AB2CD", "device"]],
             }
         )
         sb.write(
             "dextro.local.toml",
-            '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n\n[dialog]\nskip = false\nlast = "dex"\n',
+            '[wifi]\nhost = "192.0.2.10"\nadb_port = 5556\n\n[dialog]\nskip = false\nlast = "dex"\n',
         )
         sb.stub_dextro()
         res = sb.watch("--once", timeout=10)
@@ -1326,29 +1379,34 @@ class WatchTests(SandboxCase):
         self.assertIn("width = 2400", saved)
         self.assertIn("height = 1080", saved)
         self.assertIn("dpi = 280", saved)
-        self.assertIn('host = "192.168.1.50"', saved)
+        self.assertIn("max_fps = 30", saved)
+        self.assertIn('host = "192.0.2.10"', saved)
         self.assertIn("adb_port = 5556", saved)
         self.assertIn('last = "dex"', saved)
 
-        # Next dialog must preselect the saved 2400x1080 @ 280 resolution.
         (sb.dir / "zenity_calls").unlink(missing_ok=True)
         res2 = sb.watch("--once", timeout=10)
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        res_argv = sb.events("zenity")[-1]["argv"]
+        zen_after = sb.events("zenity")
+        res_argv = zen_after[-2]["argv"]
         self.assertEqual(res_argv[res_argv.index("2400x1080 @ 280") - 1], "TRUE")
         self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
+        fps_argv = zen_after[-1]["argv"]
+        self.assertEqual(fps_argv[fps_argv.index("30 fps") - 1], "TRUE")
+        self.assertEqual(fps_argv[fps_argv.index("60 fps") - 1], "FALSE")
 
-        # Restore real dextro and confirm it picks up the saved [display].
         shutil.copy(REPO / "bin" / "dextro", sb.bin / "dextro")
         cmd_res = sb.dextro("--print-cmd")
         self.assertEqual(cmd_res.returncode, 0, cmd_res.stderr)
-        self.assertIn("--new-display=2400x1080/280", shlex.split(cmd_res.stdout))
+        cmd_argv = shlex.split(cmd_res.stdout)
+        self.assertIn("--new-display=2400x1080/280", cmd_argv)
+        self.assertIn("--max-fps=30", cmd_argv)
 
     def test_resolution_unchanged_does_not_rewrite_local_toml(self) -> None:
         sb = self.sandbox(
             {
                 "track": [["frame", ["R5GX4K1AB2CD"]]],
-                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240", "60 fps"],
             }
         )
         sb.stub_dextro()
@@ -1356,7 +1414,6 @@ class WatchTests(SandboxCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse((sb.dir / "dextro.local.toml").exists())
 
-        # With an existing dextro.local.toml matching the chosen resolution, do not rewrite it.
         local_path = sb.dir / "dextro.local.toml"
         original = "# custom note\n\n[display]\nwidth = 1920\nheight = 1080\ndpi = 240\n"
         sb.write("dextro.local.toml", original)
@@ -1364,7 +1421,7 @@ class WatchTests(SandboxCase):
         sb.set_cfg(
             {
                 "track": [["frame", ["R5GX4K1AB2CD"]]],
-                "zenity": ["DeX desktop on this screen", "1920x1080 @ 240"],
+                "zenity": ["DeX desktop on this screen", "1920x1080 @ 240", "60 fps"],
             }
         )
         (sb.dir / "zenity_calls").unlink(missing_ok=True)
@@ -1387,11 +1444,206 @@ class WatchTests(SandboxCase):
         self.assertFalse((sb.dir / "dextro.local.toml").exists())
         self.assertIn("resolution dialog dismissed", res.stderr)
 
+    def test_fps_dialog_dismissed_does_not_launch_or_save(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "1920x1080 @ 240", "cancel"],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.events("zenity")), 3)
+        self.assertEqual(sb.events("dextro"), [])
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+        self.assertIn("fps dialog dismissed", res.stderr)
+
+    def test_wifi_dex_offers_only_wifi_safe_resolutions_and_30fps(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "track": [["frame", [wifi_serial]]],
+                "zenity": ["DeX desktop on this screen", "1280x800 @ 240", "30 fps"],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 3)
+
+        res_argv = zen[1]["argv"]
+        self.assertIn("--width=420", res_argv)
+        self.assertIn("--height=320", res_argv)
+        for allowed in ("1440x900 @ 240", "1280x800 @ 240", "1600x900 @ 240"):
+            self.assertIn(allowed, res_argv)
+        for disallowed in ("1920x1080 @ 240", "2400x1080 @ 280"):
+            self.assertNotIn(disallowed, res_argv)
+        self.assertEqual(res_argv[res_argv.index("1280x800 @ 240") - 1], "TRUE")
+        self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
+
+        fps_argv = zen[2]["argv"]
+        self.assertIn("30 fps", fps_argv)
+        self.assertEqual(fps_argv[fps_argv.index("30 fps") - 1], "TRUE")
+        self.assertNotIn("60 fps", fps_argv)
+
+        saved_path = sb.dir / "dextro.local.toml"
+        saved = saved_path.read_text()
+        parsed = tomllib.loads(saved)
+        self.assertEqual(parsed["display"], {"width": 1280, "height": 800, "dpi": 240})
+        self.assertNotIn("max_fps", parsed["display"])
+        self.assertEqual(parsed["wifi"], {"max_fps": 30})
+        self.assertEqual(stat.S_IMODE(saved_path.stat().st_mode), 0o600)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "dex", "--transport", "wifi"])
+
+    def test_wifi_30fps_save_does_not_affect_usb_60fps_and_respects_wifi_max_fps(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        usb_serial = "R5GX4K1AB2CD"
+        sb = self.sandbox(
+            {
+                "track": [["frame", [wifi_serial]]],
+                "zenity": ["DeX desktop on this screen", "1280x800 @ 240", "30 fps"],
+                "devices": [[usb_serial, "device"], [wifi_serial, "device"]],
+            }
+        )
+        sb.stub_dextro()
+        res_wifi = sb.watch("--once", timeout=10)
+        self.assertEqual(res_wifi.returncode, 0, res_wifi.stderr)
+
+        (sb.dir / "zenity_calls").unlink(missing_ok=True)
+        sb.set_cfg(
+            {
+                "track": [["frame", [usb_serial]]],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240", "60 fps"],
+                "devices": [[usb_serial, "device"], [wifi_serial, "device"]],
+            }
+        )
+        res_usb = sb.watch("--once", timeout=10)
+        self.assertEqual(res_usb.returncode, 0, res_usb.stderr)
+        usb_fps_argv = sb.events("zenity")[-1]["argv"]
+        self.assertEqual(usb_fps_argv[usb_fps_argv.index("60 fps") - 1], "TRUE")
+        self.assertEqual(usb_fps_argv[usb_fps_argv.index("30 fps") - 1], "FALSE")
+
+        sb.write("dextro.local.toml", "[display]\nmax_fps = 60\n\n[wifi]\nmax_fps = 24\n")
+        (sb.dir / "zenity_calls").unlink(missing_ok=True)
+        sb.set_cfg(
+            {
+                "track": [["frame", [wifi_serial]]],
+                "zenity": ["DeX desktop on this screen", "1280x800 @ 240", "cancel"],
+                "devices": [[usb_serial, "device"], [wifi_serial, "device"]],
+            }
+        )
+        res_wifi24 = sb.watch("--once", timeout=10)
+        self.assertEqual(res_wifi24.returncode, 0, res_wifi24.stderr)
+        wifi_fps_argv = sb.events("zenity")[-1]["argv"]
+        self.assertIn("24 fps", wifi_fps_argv)
+        self.assertEqual(wifi_fps_argv[wifi_fps_argv.index("24 fps") - 1], "TRUE")
+        self.assertEqual(wifi_fps_argv[wifi_fps_argv.index("30 fps") - 1], "FALSE")
+        self.assertNotIn("60 fps", wifi_fps_argv)
+
+        shutil.copy(REPO / "bin" / "dextro", sb.bin / "dextro")
+        cmd_wifi = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(cmd_wifi.returncode, 0, cmd_wifi.stderr)
+        wifi_argv = shlex.split(cmd_wifi.stdout)
+        self.assertIn("--video-bit-rate=4M", wifi_argv)
+        self.assertIn("--max-fps=24", wifi_argv)
+
+        cmd_usb = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(cmd_usb.returncode, 0, cmd_usb.stderr)
+        self.assertIn("--max-fps=60", shlex.split(cmd_usb.stdout))
+
+        sb.write("dextro.local.toml", "[display]\nmax_fps = 24\n\n[wifi]\nmax_fps = 30\n")
+        cmd_wifi30 = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(cmd_wifi30.returncode, 0, cmd_wifi30.stderr)
+        self.assertIn("--max-fps=30", shlex.split(cmd_wifi30.stdout))
+        cmd_usb24 = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(cmd_usb24.returncode, 0, cmd_usb24.stderr)
+        self.assertIn("--max-fps=24", shlex.split(cmd_usb24.stdout))
+
+    def test_local_config_written_with_0600_by_dextro_and_watcher(self) -> None:
+        sb_dextro = self.sandbox(
+            {
+                "devices": [["192.0.2.10:5555", "device"]],
+                "scrcpy": [{"rc": 0}],
+            }
+        )
+        local_dextro = sb_dextro.dir / "dextro.local.toml"
+        local_dextro.write_text("[display]\nmax_fps = 60\n", encoding="utf-8")
+        local_dextro.chmod(0o644)
+        res_dextro = sb_dextro.dextro("--transport", "wifi", "--mode", "mirror")
+        self.assertEqual(res_dextro.returncode, 0, res_dextro.stderr)
+        self.assertEqual(stat.S_IMODE(local_dextro.stat().st_mode), 0o600)
+
+        sb_watch = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": ["DeX desktop on this screen", "1920x1080 @ 240", "30 fps"],
+            }
+        )
+        sb_watch.stub_dextro()
+        local_watch = sb_watch.dir / "dextro.local.toml"
+        local_watch.write_text('[wifi]\nhost = "192.0.2.10"\n', encoding="utf-8")
+        local_watch.chmod(0o644)
+        res_watch = sb_watch.watch("--once", timeout=10)
+        self.assertEqual(res_watch.returncode, 0, res_watch.stderr)
+        self.assertEqual(stat.S_IMODE(local_watch.stat().st_mode), 0o600)
+
+    def test_zenity_dialogs_pass_no_markup_for_model_text(self) -> None:
+        model = "Galaxy <b>S25</b> & Ultra"
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "model": model,
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240", "60 fps"],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 3)
+        for ev in zen:
+            argv = ev["argv"]
+            self.assertIn("--no-markup", argv)
+            text = argv[argv.index("--text") + 1]
+            self.assertIn(model, text)
+
+    def test_wifi_dex_preset_selection_with_saved_resolution(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "track": [["frame", [wifi_serial]]],
+                "zenity": ["DeX desktop on this screen", "cancel"],
+            }
+        )
+        sb.write("dextro.local.toml", "[display]\nwidth = 1920\nheight = 1080\ndpi = 240\n")
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        res_argv = sb.events("zenity")[1]["argv"]
+        self.assertNotIn("1920x1080 @ 240", res_argv)
+        self.assertNotIn("2400x1080 @ 280", res_argv)
+        self.assertEqual(res_argv[res_argv.index("1280x800 @ 240") - 1], "TRUE")
+
+        sb2 = self.sandbox(
+            {
+                "track": [["frame", [wifi_serial]]],
+                "zenity": ["DeX desktop on this screen", "cancel"],
+            }
+        )
+        sb2.write("dextro.local.toml", "[display]\nwidth = 1600\nheight = 900\ndpi = 240\n")
+        res2 = sb2.watch("--once", timeout=10)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        res2_argv = sb2.events("zenity")[1]["argv"]
+        self.assertEqual(res2_argv[res2_argv.index("1600x900 @ 240") - 1], "TRUE")
+        self.assertEqual(res2_argv[res2_argv.index("1280x800 @ 240") - 1], "FALSE")
+
     def test_custom_config_resolution_is_preselected_in_dialog(self) -> None:
         sb = self.sandbox(
             {
                 "track": [["frame", ["R5GX4K1AB2CD"]]],
-                "zenity": ["DeX desktop on this screen", "2560x1440 @ 240"],
+                "zenity": ["DeX desktop on this screen", "2560x1440 @ 240", "60 fps"],
             }
         )
         sb.write("dextro.local.toml", "[display]\nwidth = 2560\nheight = 1440\ndpi = 240\n")
@@ -1403,7 +1655,7 @@ class WatchTests(SandboxCase):
         self.assertEqual(res_argv[res_argv.index("2560x1440 @ 240") - 1], "TRUE")
         self.assertEqual(res_argv[res_argv.index("1440x900 @ 240") - 1], "FALSE")
 
-    def test_parse_resolution_choice_variants(self) -> None:
+    def test_parse_resolution_and_fps_choice_variants(self) -> None:
         import importlib.machinery
         import importlib.util
 
@@ -1423,6 +1675,13 @@ class WatchTests(SandboxCase):
         self.assertIsNone(mod.parse_resolution_choice("0x900 @ 240"))
         self.assertIsNone(mod.parse_resolution_choice("1920x1080"))
         self.assertIsNone(mod.parse_resolution_choice("bogus"))
+
+        self.assertEqual(mod.parse_fps_choice("30 fps"), 30)
+        self.assertEqual(mod.parse_fps_choice("60 fps"), 60)
+        self.assertEqual(mod.parse_fps_choice("  30FPS "), 30)
+        self.assertIsNone(mod.parse_fps_choice("0 fps"))
+        self.assertIsNone(mod.parse_fps_choice("60"))
+        self.assertIsNone(mod.parse_fps_choice("bogus"))
 
     def test_debounce_short_replug(self) -> None:
         sb = self.sandbox(
@@ -1452,14 +1711,14 @@ class WatchTests(SandboxCase):
         self.assertNotIn("already open", res.stderr)
 
     def test_two_serials_of_one_phone_give_one_dialog(self) -> None:
-        sb = self.sandbox({"track": [["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]})
+        sb = self.sandbox({"track": [["frame", ["192.0.2.10:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]})
         res = sb.watch(timeout=20)
         self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
 
     def test_second_serial_after_dialog_closed_is_same_phone(self) -> None:
         sb = self.sandbox(
-            {"track": [["frame", ["192.168.1.50:5555"]], ["sleep", 4],
-                       ["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
+            {"track": [["frame", ["192.0.2.10:5555"]], ["sleep", 4],
+                       ["frame", ["192.0.2.10:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
         )
         res = sb.watch(timeout=20)
         self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
@@ -1467,8 +1726,8 @@ class WatchTests(SandboxCase):
     def test_failed_getprop_is_not_cached(self) -> None:
         sb = self.sandbox(
             {"getprop_fail_first": 1,
-             "track": [["frame", ["192.168.1.50:5555"]], ["sleep", 4],
-                       ["frame", ["192.168.1.50:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
+             "track": [["frame", ["192.0.2.10:5555"]], ["sleep", 4],
+                       ["frame", ["192.0.2.10:5555", "adb-X._adb-tls-connect._tcp"]], ["sleep", 1]]}
         )
         res = sb.watch(timeout=20)
         self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
@@ -1520,7 +1779,7 @@ class WatchTests(SandboxCase):
         self.assertIn("same phone already present over USB", res.stderr)
 
     def test_both_wifi_and_usb_together_prefer_usb_serial(self) -> None:
-        wifi_serial = "192.168.1.50:5555"
+        wifi_serial = "192.0.2.10:5555"
         usb_serial = "R5GX4K1AB2CD"
         sb = self.sandbox(
             {
@@ -1567,7 +1826,7 @@ class WatchTests(SandboxCase):
         sb = self.sandbox(
             {
                 "track": [["frame", ["S1"]], ["sleep", 4]],
-                "zenity": ["DeX desktop on this screen", "1440x900 @ 240"],
+                "zenity": ["DeX desktop on this screen", "1440x900 @ 240", "60 fps"],
             }
         )
         sb.stub_dextro()
@@ -1628,14 +1887,12 @@ class SingleInstanceLockTests(SandboxCase):
             self.assertEqual(len(sb.scrcpy_runs()), 1)
             self.assertFalse([e for e in sb.events("flatpak") if e["argv"][:1] == ["kill"]])
 
-            # Read-only subcommands still work while the session holds the lock.
             self.assertEqual(sb.dextro("--status").returncode, 0)
             self.assertEqual(sb.dextro("--print-cmd").returncode, 0)
         finally:
             first.send_signal(signal.SIGTERM)
             first.communicate(timeout=15)
 
-        # Lock is released after the first process exits.
         sb.set_cfg(
             {
                 "devices": [["R5GX4K1AB2CD", "device", "usb:1-4 model:SM_S938B"]],
@@ -1810,7 +2067,6 @@ class AppImageConfigTests(SandboxCase):
         self.assertEqual(res_appimage.returncode, 0, res_appimage.stderr)
         self.assertIn("--video-bit-rate=16M", shlex.split(res_appimage.stdout))
 
-        # Without APPIMAGE set, the repo copy wins as before.
         res_repo = sb.dextro(
             "--print-cmd",
             env_overrides={
@@ -1862,7 +2118,7 @@ class AppImageConfigTests(SandboxCase):
     def test_appimage_writes_local_toml_to_xdg_config_dir(self) -> None:
         sb = self.sandbox(
             {
-                "devices": [["192.168.1.50:5555", "device"]],
+                "devices": [["192.0.2.10:5555", "device"]],
                 "scrcpy": [{"rc": 0}],
             }
         )
@@ -1883,9 +2139,671 @@ class AppImageConfigTests(SandboxCase):
         xdg_local = xdg / "dextro" / "dextro.local.toml"
         self.assertTrue(xdg_local.exists())
         saved = xdg_local.read_text()
-        self.assertIn('host = "192.168.1.50"', saved)
+        self.assertIn('host = "192.0.2.10"', saved)
         self.assertIn("adb_port = 5555", saved)
         self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+
+class WifiAdaptiveTests(SandboxCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("dextro_adapt_mod", str(REPO / "bin" / "dextro"))
+        spec = importlib.util.spec_from_loader("dextro_adapt_mod", loader)
+        assert spec is not None
+        cls.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.mod)
+
+    def run_adaptive_cli(
+        self,
+        sb: Sandbox,
+        overrides: dict[str, object],
+        *args: str,
+        timeout: float = 20,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            sys.executable,
+            "-c",
+            ADAPT_RUNNER,
+            str(sb.bin / "dextro"),
+            json.dumps(overrides),
+            *args,
+        ]
+        return subprocess.run(
+            cmd,
+            env=sb.env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=sb.dir,
+        )
+
+    def test_next_tier_idle_zeros_stay_and_motion_or_low_nonzero_degrades(self) -> None:
+        fn = self.mod.next_tier
+        self.assertEqual(fn(0, 0, [0] * 5, 60.0), 0)
+        self.assertEqual(fn(0, 0, [0] * 10, 60.0), 0)
+        self.assertEqual(fn(1, 0, [0] * 10, 60.0), 1)
+        self.assertEqual(fn(2, 0, [0] * 10, 60.0), 2)
+        self.assertEqual(fn(0, 0, [0, 0, 0, 0, 10], 20.0), 0)
+        self.assertEqual(fn(0, 0, [0, 0, 0, 12, 15], 20.0), 0)
+        self.assertEqual(fn(0, 0, [0, 0, 15, 18, 20], 20.0), 1)
+        self.assertEqual(fn(0, 0, [0, 0, 24, 24, 24], 20.0), 0)
+        self.assertEqual(fn(0, 0, [30, 29, 0, 0, 0], 15.0), 1)
+        self.assertEqual(fn(0, 0, [28, 0, 0, 0, 0], 15.0), 1)
+        self.assertEqual(fn(0, 0, [0, 0, 40, 40, 40], 15.0), 1)
+        self.assertEqual(fn(1, 0, [30, 0, 30, 0, 30], 20.0), 2)
+        self.assertEqual(fn(2, 0, [22, 0, 0, 0, 0], 20.0), 3)
+        self.assertEqual(fn(0, 0, [0, 30, 30, 30, 30], 20.0), 0)
+        self.assertEqual(fn(0, 0, [30, 0, 0, 0], 20.0), 0)
+
+    def test_next_tier_degrades_on_avg_below_24(self) -> None:
+        fn = self.mod.next_tier
+        self.assertEqual(fn(0, 0, [23, 24, 24, 24, 24], 15.0), 1)
+        self.assertEqual(fn(0, 0, [14, 14, 14, 15, 14], 15.0), 1)
+        self.assertEqual(fn(0, 0, [24, 24, 24, 24, 24], 15.0), 0)
+        self.assertEqual(fn(2, 0, [22, 23, 24, 22, 23], 20.0), 2)
+        self.assertEqual(fn(2, 0, [21, 22, 22, 22, 22], 20.0), 3)
+
+    def test_next_tier_no_change_inside_15s(self) -> None:
+        fn = self.mod.next_tier
+        self.assertEqual(fn(0, 0, [14, 14, 14, 14, 14], 0.0), 0)
+        self.assertEqual(fn(0, 0, [14, 14, 14, 14, 14], 14.9), 0)
+        self.assertEqual(fn(0, 0, [30, 30, 0, 0, 0], 14.9), 0)
+        self.assertEqual(fn(1, 0, [30] * 25, 14.99), 1)
+        self.assertEqual(fn(0, 0, [0, 0, 0, 0, 0], 15.0), 0)
+        self.assertEqual(fn(0, 0, [14, 14, 14, 14, 14], 15.0), 1)
+        self.assertEqual(fn(0, 0, [30, 30, 0, 0, 0], 15.0), 1)
+        self.assertEqual(fn(1, 0, [28] * 20, 15.0), 0)
+
+    def test_next_tier_recovers_after_20s_at_cap_minus_2(self) -> None:
+        fn = self.mod.next_tier
+        self.assertEqual(fn(1, 0, [28] * 20, 20.0), 0)
+        self.assertEqual(fn(1, 0, [28] * 19, 20.0), 1)
+        self.assertEqual(fn(1, 0, [28] * 10 + [27] + [28] * 9, 20.0), 1)
+        self.assertEqual(fn(2, 0, [22] * 20, 20.0), 1)
+        self.assertEqual(fn(3, 0, [13] * 20, 20.0), 2)
+        self.assertEqual(fn(3, 0, [12] + [13] * 19, 20.0), 3)
+
+    def test_next_tier_never_exceeds_ceiling_or_bottom(self) -> None:
+        fn = self.mod.next_tier
+        self.assertEqual(fn(0, 0, [30] * 30, 60.0), 0)
+        self.assertEqual(fn(1, 1, [30] * 30, 60.0), 1)
+        self.assertEqual(fn(0, 2, [30] * 30, 60.0), 2)
+        self.assertEqual(fn(3, 0, [0, 0, 0, 0, 0], 60.0), 3)
+        self.assertEqual(fn(3, 0, [5, 5, 5, 5, 5], 60.0), 3)
+        self.assertEqual(fn(3, 0, [15, 15, 0, 0, 0], 60.0), 3)
+
+    def test_wifi_quality_profiles_cap_at_tier0_and_keep_flags(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox({"devices": [[wifi_serial, "device"]], "sdk": 37})
+        for quality in ("fast", "balanced", "sharp"):
+            with self.subTest(quality=quality):
+                res = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "dex", "--quality", quality)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertIn("--video-codec=h265", argv)
+                self.assertIn("--video-bit-rate=16M", argv)
+                self.assertIn("--max-fps=30", argv)
+                self.assertIn("--print-fps", argv)
+                self.assertIn("--no-audio", argv)
+                self.assertIn("--new-display=1440x900/240", argv)
+                self.assertIn("--stay-awake", argv)
+                self.assertIn("--screen-off-timeout=600", argv)
+                self.assertIn("--vd-desktop-mode", argv)
+                self.assertIn("--display-ime-policy=hide", argv)
+                self.assertFalse(any(a.startswith("--video-buffer") for a in argv))
+
+    def test_wifi_config_ceiling_and_no_adaptive_flags(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox({"devices": [[wifi_serial, "device", "model:SM_S938B"]], "sdk": 37})
+        sb.write("dextro.toml", '[wifi]\nbitrate = "8M"\nmax_fps = 30\nadaptive = true\n')
+
+        res_cmd = sb.dextro("--print-cmd", "--transport", "wifi", "--quality", "sharp")
+        self.assertEqual(res_cmd.returncode, 0, res_cmd.stderr)
+        argv = shlex.split(res_cmd.stdout)
+        self.assertIn("--video-bit-rate=8M", argv)
+        self.assertIn("--max-fps=30", argv)
+        self.assertIn("--print-fps", argv)
+
+        res_status = sb.dextro("--status", "--transport", "wifi")
+        self.assertEqual(res_status.returncode, 0, res_status.stderr)
+        self.assertIn("adapt=wifi:8M/30(ceil)", res_status.stdout)
+
+        res_static_cmd = sb.dextro("--print-cmd", "--transport", "wifi", "--no-adaptive")
+        self.assertEqual(res_static_cmd.returncode, 0, res_static_cmd.stderr)
+        static_argv = shlex.split(res_static_cmd.stdout)
+        self.assertIn("--video-bit-rate=8M", static_argv)
+        self.assertIn("--max-fps=30", static_argv)
+        self.assertNotIn("--print-fps", static_argv)
+
+        res_static_status = sb.dextro("--status", "--transport", "wifi", "--no-adaptive")
+        self.assertEqual(res_static_status.returncode, 0, res_static_status.stderr)
+        self.assertIn("adapt=wifi:8M/30(static)", res_static_status.stdout)
+
+        sb.write("dextro.local.toml", "[wifi]\nmax_fps = 24\nadaptive = false\n")
+        res_t2 = sb.dextro("--status", "--transport", "wifi")
+        self.assertEqual(res_t2.returncode, 0, res_t2.stderr)
+        self.assertIn("adapt=wifi:4M/24(static)", res_t2.stdout)
+
+    def test_usb_unaffected_by_wifi_adaptive_and_ceiling(self) -> None:
+        sb = self.sandbox(
+            {"devices": [["R5GX4K1AB2CD", "device", "usb:1-4 model:SM_S938B"]], "sdk": 37}
+        )
+        sb.set_usb_speed("1-4", "480")
+        sb.write("dextro.toml", '[wifi]\nadaptive = true\nbitrate = "4M"\nmax_fps = 15\n')
+        expected = {
+            "fast": ("16M", "30"),
+            "balanced": ("40M", "60"),
+            "sharp": ("80M", "60"),
+        }
+        for quality, (bitrate, fps) in expected.items():
+            with self.subTest(quality=quality):
+                res = sb.dextro("--print-cmd", "--transport", "usb", "--quality", quality)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                argv = shlex.split(res.stdout)
+                self.assertIn(f"--video-bit-rate={bitrate}", argv)
+                self.assertIn(f"--max-fps={fps}", argv)
+                self.assertNotIn("--print-fps", argv)
+                self.assertFalse(any(a.startswith("--video-buffer") for a in argv))
+
+        res_status = sb.dextro("--status", "--transport", "usb")
+        self.assertEqual(res_status.returncode, 0, res_status.stderr)
+        self.assertNotIn("adapt=", res_status.stdout)
+
+    def test_wifi_below_lowest_tier_clamps_and_warns(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [
+                    [wifi_serial, "device", "model:SM_S938B"],
+                    ["R5GX4K1AB2CD", "device", "usb:1-4 model:SM_S938B"],
+                ]
+            }
+        )
+        sb.set_usb_speed("1-4", "480")
+
+        for label, toml in (
+            ("low_bitrate", '[wifi]\nbitrate = "1M"\nmax_fps = 30\n'),
+            ("low_fps", '[wifi]\nbitrate = "16M"\nmax_fps = 10\n'),
+            ("both_low", '[wifi]\nbitrate = "500K"\nmax_fps = 5\n'),
+        ):
+            with self.subTest(case=label):
+                sb.write("dextro.toml", toml)
+                res_cmd = sb.dextro("--print-cmd", "--transport", "wifi", "--mode", "mirror")
+                self.assertEqual(res_cmd.returncode, 0, res_cmd.stderr)
+                argv = shlex.split(res_cmd.stdout)
+                self.assertIn("--video-bit-rate=2.5M", argv)
+                self.assertIn("--max-fps=15", argv)
+                warn_lines = [line for line in res_cmd.stderr.splitlines() if line.strip()]
+                self.assertEqual(len(warn_lines), 1, res_cmd.stderr)
+                self.assertIn("warning:", warn_lines[0])
+                self.assertIn("2.5M/15", warn_lines[0])
+
+                res_status = sb.dextro("--status", "--transport", "wifi")
+                self.assertEqual(res_status.returncode, 0, res_status.stderr)
+                self.assertIn("adapt=wifi:2.5M/15(ceil)", res_status.stdout)
+                self.assertIn("warning:", res_status.stderr)
+
+        sb.write("dextro.toml", '[wifi]\nbitrate = "1M"\nmax_fps = 10\n')
+        res_usb = sb.dextro("--print-cmd", "--transport", "usb", "--mode", "dex", "--quality", "sharp")
+        self.assertEqual(res_usb.returncode, 0, res_usb.stderr)
+        self.assertEqual(res_usb.stderr.strip(), "")
+        usb_argv = shlex.split(res_usb.stdout)
+        self.assertIn("--video-bit-rate=80M", usb_argv)
+        self.assertIn("--max-fps=60", usb_argv)
+
+    def test_adaptive_idle_all_zeros_10s_does_not_relaunch(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [
+                    {
+                        "lines": [[0.0, DEX_OK, "stdout"]]
+                        + [[0.01, "INFO: 0 fps\n", "stdout"]] * 10,
+                        "rc": 0,
+                    }
+                ],
+            }
+        )
+        res = self.run_adaptive_cli(
+            sb,
+            {"ADAPT_MIN_CHANGE_SECS": 0.0},
+            "--transport",
+            "wifi",
+            "--mode",
+            "dex",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.scrcpy_runs()), 1)
+        self.assertNotIn("adapt: tier", res.stderr)
+
+    def test_adaptive_motion_then_zeros_degrades(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [
+                    {
+                        "lines": [
+                            [0.0, DEX_OK, "stdout"],
+                            [0.05, "INFO: 30 fps\n", "stdout"],
+                            [0.01, "INFO: 29 fps\n", "stdout"],
+                            [0.01, "INFO: 0 fps\n", "stdout"],
+                            [0.01, "INFO: 0 fps\n", "stdout"],
+                            [0.01, "INFO: 0 fps\n", "stdout"],
+                        ],
+                        "sleep": 5,
+                        "rc": 0,
+                    },
+                    {
+                        "lines": [[0.0, DEX_OK, "stdout"], [0.01, "INFO: 30 fps\n", "stdout"]],
+                        "rc": 0,
+                    },
+                ],
+            }
+        )
+        res = self.run_adaptive_cli(
+            sb,
+            {"ADAPT_MIN_CHANGE_SECS": 0.02},
+            "--transport",
+            "wifi",
+            "--mode",
+            "dex",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("adapt: tier 0 -> 1", res.stderr)
+        runs = sb.scrcpy_runs()
+        self.assertEqual(len(runs), 2)
+        self.assertIn("--video-bit-rate=16M", runs[0])
+        self.assertIn("--video-bit-rate=8M", runs[1])
+
+    def test_adaptive_degrades_on_avg_below_24_and_holds_lock(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "sdk": 37,
+                "scrcpy": [
+                    {
+                        "lines": [
+                            [0.0, DEX_OK, "stdout"],
+                            [0.05, "14 fps\n", "stderr"],
+                            [0.02, "14 fps\n", "stderr"],
+                            [0.02, "14 fps\n", "stderr"],
+                            [0.02, "15 fps\n", "stderr"],
+                            [0.02, "14 fps\n", "stderr"],
+                        ],
+                        "sleep": 5,
+                        "rc": 0,
+                    },
+                    {
+                        "lines": [[0.0, DEX_OK, "stdout"], [0.05, "INFO: 30 fps\n", "stdout"]],
+                        "sleep": 0.8,
+                        "rc": 0,
+                    },
+                ],
+            }
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                ADAPT_RUNNER,
+                str(sb.bin / "dextro"),
+                json.dumps({"ADAPT_MIN_CHANGE_SECS": 0.05}),
+                "--transport",
+                "wifi",
+                "--mode",
+                "dex",
+                "--resolution",
+                "1920x1080@240",
+            ],
+            env=sb.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=sb.dir,
+        )
+        deadline = time.monotonic() + 10
+        while len(sb.scrcpy_runs()) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(sb.scrcpy_runs()), 2, "expected tier 0 -> 1 relaunch")
+        second = sb.dextro("--transport", "wifi", "--mode", "dex")
+        self.assertEqual(second.returncode, 4, second.stderr)
+        self.assertEqual(second.stderr.strip(), "dextro: a dex session is already running")
+
+        _out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("adapt: tier 0 -> 1 (avg 14.2 fps)", err)
+
+        runs = sb.scrcpy_runs()
+        self.assertEqual(len(runs), 2)
+        self.assertIn("--video-bit-rate=16M", runs[0])
+        self.assertIn("--max-fps=30", runs[0])
+        self.assertIn("--video-bit-rate=8M", runs[1])
+        self.assertIn("--max-fps=30", runs[1])
+        for run in runs:
+            self.assertIn("--print-fps", run)
+            self.assertIn("--video-codec=h265", run)
+            self.assertIn("--no-audio", run)
+            self.assertIn("--new-display=1920x1080/240", run)
+            self.assertIn("--stay-awake", run)
+            self.assertIn("--screen-off-timeout=600", run)
+            self.assertIn("--vd-desktop-mode", run)
+            self.assertIn("--display-ime-policy=hide", run)
+        self.assertTrue([e for e in sb.events("flatpak") if e["argv"][:1] == ["kill"]])
+
+    def test_adaptive_degrades_on_two_zeros_and_recovers(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [
+                    {
+                        "lines": [
+                            [0.05, "0 fps\n", "stderr"],
+                            [0.01, "30 fps\n", "stderr"],
+                            [0.01, "0 fps\n", "stderr"],
+                            [0.01, "30 fps\n", "stderr"],
+                            [0.01, "30 fps\n", "stderr"],
+                        ],
+                        "sleep": 5,
+                        "rc": 0,
+                    },
+                    {
+                        "lines": [
+                            [0.05, "INFO: 28 fps\n", "stdout"],
+                            [0.01, "INFO: 29 fps\n", "stdout"],
+                            [0.01, "INFO: 30 fps\n", "stdout"],
+                        ],
+                        "sleep": 5,
+                        "rc": 0,
+                    },
+                    {
+                        "lines": [[0.01, "INFO: 30 fps\n", "stdout"]],
+                        "rc": 0,
+                    },
+                ],
+            }
+        )
+        res = self.run_adaptive_cli(
+            sb,
+            {"ADAPT_MIN_CHANGE_SECS": 0.03, "ADAPT_RECOVER_SECS": 3},
+            "--transport",
+            "wifi",
+            "--mode",
+            "mirror",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("adapt: tier 0 -> 1 (avg 18.0 fps)", res.stderr)
+        self.assertIn("adapt: tier 1 -> 0 (avg 29.0 fps)", res.stderr)
+        runs = sb.scrcpy_runs()
+        self.assertEqual(len(runs), 3)
+        self.assertIn("--video-bit-rate=16M", runs[0])
+        self.assertIn("--video-bit-rate=8M", runs[1])
+        self.assertIn("--video-bit-rate=16M", runs[2])
+
+    def test_no_adaptive_keeps_ceiling_statically(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [
+                    {
+                        "lines": [[0.0, "0 fps\n", "stderr"]] * 6,
+                        "rc": 0,
+                    }
+                ],
+            }
+        )
+        res = self.run_adaptive_cli(
+            sb,
+            {"ADAPT_MIN_CHANGE_SECS": 0.0},
+            "--transport",
+            "wifi",
+            "--mode",
+            "mirror",
+            "--no-adaptive",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        runs = sb.scrcpy_runs()
+        self.assertEqual(len(runs), 1)
+        self.assertIn("--video-bit-rate=16M", runs[0])
+        self.assertIn("--max-fps=30", runs[0])
+        self.assertNotIn("--print-fps", runs[0])
+        self.assertNotIn("adapt: tier", res.stderr)
+
+    def test_adaptive_dex_fallback_and_sigterm(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb_fb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [{"out": "ERROR: boom\n", "rc": 1}, {"out": "mirror up\n", "rc": 0}],
+            }
+        )
+        res_fb = sb_fb.dextro("--transport", "wifi", "--mode", "dex")
+        self.assertEqual(res_fb.returncode, 0, res_fb.stderr)
+        self.assertIn("falling back to mirror", res_fb.stderr)
+        fb_runs = sb_fb.scrcpy_runs()
+        self.assertEqual(len(fb_runs), 2)
+        self.assertTrue(any(a.startswith("--new-display") for a in fb_runs[0]))
+        self.assertFalse(any(a.startswith("--new-display") for a in fb_runs[1]))
+
+        sb_sig = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "scrcpy": [{"out": DEX_OK, "sleep": 30, "rc": 0}],
+            }
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(sb_sig.bin / "dextro"), "--transport", "wifi", "--mode", "dex"],
+            env=sb_sig.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=sb_sig.dir,
+        )
+        deadline = time.monotonic() + 10
+        while not sb_sig.scrcpy_runs() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
+        self.assertEqual(len(sb_sig.scrcpy_runs()), 1)
+        self.assertNotIn("falling back", err)
+        self.assertTrue([e for e in sb_sig.events("flatpak") if e["argv"][:1] == ["kill"]])
+
+
+class SessionFileTests(SandboxCase):
+    def _write_session(self, sb: Sandbox, data: dict) -> Path:
+        path = sb.runtime_dir / "dextro-session.json"
+        path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        return path
+
+    def test_dextro_writes_session_json_updates_display_and_removes_on_exit(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "serialno": "R5GX4K1AB2CD",
+                "scrcpy": [
+                    {
+                        "out": "[server] INFO: New display: 1440x900/240 (id=42)\n",
+                        "sleep": 30,
+                        "rc": 0,
+                    }
+                ],
+            }
+        )
+        session_path = sb.runtime_dir / "dextro-session.json"
+        proc = subprocess.Popen(
+            [sys.executable, str(sb.bin / "dextro"), "--transport", "wifi", "--mode", "dex"],
+            env=sb.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=sb.dir,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            data: dict | None = None
+            while time.monotonic() < deadline:
+                if session_path.exists():
+                    try:
+                        loaded = json.loads(session_path.read_text(encoding="utf-8"))
+                    except ValueError:
+                        loaded = None
+                    if isinstance(loaded, dict) and loaded.get("display") == 42:
+                        data = loaded
+                        break
+                time.sleep(0.05)
+            self.assertIsNotNone(data, "expected dextro-session.json with display=42")
+            assert data is not None
+            self.assertEqual(data["phone"], "R5GX4K1AB2CD")
+            self.assertEqual(data["transport"], "wifi")
+            self.assertEqual(data["mode"], "dex")
+            self.assertEqual(data["display"], 42)
+            self.assertEqual(data["pid"], proc.pid)
+            self.assertIsInstance(data["started"], str)
+            self.assertIn("T", data["started"])
+            self.assertEqual(stat.S_IMODE(session_path.stat().st_mode), 0o600)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15)
+
+        self.assertFalse(session_path.exists(), "dextro-session.json should be removed on clean exit")
+
+    def test_wifi_session_active_usb_arrival_no_prompt_then_prompts_when_gone(self) -> None:
+        wifi_serial = "192.0.2.10:5555"
+        usb_serial = "R5GX4K1AB2CD"
+        sb = self.sandbox(
+            {
+                "devices": [[wifi_serial, "device"]],
+                "serialno": "R5GX4K1AB2CD",
+                "scrcpy": [
+                    {
+                        "out": "[server] INFO: New display: 1280x800/240 (id=39)\n",
+                        "sleep": 30,
+                        "rc": 0,
+                    }
+                ],
+                "track": [["frame", [usb_serial]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        session_path = sb.runtime_dir / "dextro-session.json"
+        proc = subprocess.Popen(
+            [sys.executable, str(sb.bin / "dextro"), "--transport", "wifi", "--mode", "dex"],
+            env=sb.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=sb.dir,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not session_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(session_path.exists())
+
+            res_suppressed = sb.watch("--once", timeout=10)
+            self.assertEqual(res_suppressed.returncode, 0, res_suppressed.stderr)
+            self.assertEqual(sb.events("zenity"), [])
+            self.assertIn(
+                f"{usb_serial}: session active over wifi — no prompt",
+                res_suppressed.stderr,
+            )
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=15)
+
+        self.assertFalse(session_path.exists())
+
+        res_prompted = sb.watch("--once", timeout=10)
+        self.assertEqual(res_prompted.returncode, 0, res_prompted.stderr)
+        self.assertEqual(len(sb.events("zenity")), 1, res_prompted.stderr)
+        self.assertIn("SM-S938B connected via USB", sb.events("zenity")[0]["argv"])
+
+    def test_stale_session_file_dead_pid_is_ignored_and_prompts(self) -> None:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=10)
+        dead_pid = dead_proc.pid
+
+        sb = self.sandbox(
+            {
+                "serialno": "R5GX4K1AB2CD",
+                "track": [["frame", ["R5GX4K1AB2CD"]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        self._write_session(
+            sb,
+            {
+                "phone": "R5GX4K1AB2CD",
+                "transport": "wifi",
+                "mode": "dex",
+                "display": 12,
+                "pid": dead_pid,
+                "started": "2027-01-01T00:00:00+00:00",
+            },
+        )
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+        self.assertNotIn("no prompt", res.stderr)
+
+    def test_active_session_for_other_phone_still_prompts(self) -> None:
+        sb = self.sandbox(
+            {
+                "serialno": {"PHONE_B_USB": "SERIAL_B"},
+                "model": {"PHONE_B_USB": "Pixel 9"},
+                "track": [["frame", ["PHONE_B_USB"]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        self._write_session(
+            sb,
+            {
+                "phone": "SERIAL_A",
+                "transport": "wifi",
+                "mode": "dex",
+                "display": 15,
+                "pid": os.getpid(),
+                "started": "2027-01-01T00:00:00+00:00",
+            },
+        )
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+        self.assertIn("Pixel 9 connected via USB", sb.events("zenity")[0]["argv"])
+
+    def test_active_session_same_transport_still_prompts(self) -> None:
+        sb = self.sandbox(
+            {
+                "serialno": "R5GX4K1AB2CD",
+                "track": [["frame", ["R5GX4K1AB2CD"]], ["sleep", 5]],
+                "zenity": "cancel",
+            }
+        )
+        self._write_session(
+            sb,
+            {
+                "phone": "R5GX4K1AB2CD",
+                "transport": "usb",
+                "mode": "dex",
+                "display": 15,
+                "pid": os.getpid(),
+                "started": "2027-01-01T00:00:00+00:00",
+            },
+        )
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+        self.assertNotIn("no prompt", res.stderr)
 
 
 class UnitTests(unittest.TestCase):

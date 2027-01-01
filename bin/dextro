@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import errno
 import fcntl
+import json
 import os
+import pty
 import re
 import selectors
 import shlex
@@ -15,22 +18,35 @@ import shutil
 import signal
 import subprocess
 import sys
+import termios
 import time
 import tomllib
-from collections.abc import Iterator, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _home_dir(env: Mapping[str, str]) -> Path:
+    home = env.get("HOME")
+    return Path(home) if home else Path.home()
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    """Compare paths after resolving symlinks (Silverblue has /home -> /var/home)."""
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
 def _xdg_config_dir(env: Mapping[str, str]) -> Path:
     xdg = env.get("XDG_CONFIG_HOME")
     if xdg:
         return Path(xdg) / "dextro"
-    home = env.get("HOME")
-    base = Path(home) if home else Path.home()
-    return base / ".config" / "dextro"
+    return _home_dir(env) / ".config" / "dextro"
 
 
 def resolve_config_paths(
@@ -47,7 +63,7 @@ def resolve_config_paths(
         return config_dir, config_path, config_dir / "dextro.local.toml"
     if (repo_root / "dextro.toml").exists() or (repo_root / "dextro.local.toml").exists():
         config_dir = repo_root
-    elif repo_root == Path.home() / ".local":
+    elif _same_path(repo_root, _home_dir(environ) / ".local"):
         config_dir = _xdg_config_dir(environ)
     else:
         config_dir = repo_root
@@ -77,9 +93,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "width": 1440,
         "height": 900,
         "dpi": 240,
+        "max_fps": 60,
     },
     "wifi": {
         "adb_port": 5556,
+        "adaptive": True,
+        "max_fps": 30,
+        "bitrate": "16M",
     },
 }
 
@@ -89,14 +109,36 @@ QUALITY_PROFILES: dict[str, tuple[str, str, int]] = {
     "sharp": ("h265", "80M", 60),
 }
 
-# Keys a config file may set; [wifi].host and [dialog] are optional and have no default.
+# Wi-Fi (bitrate, max-fps) ladder, best first; USB uses QUALITY_PROFILES.
+WIFI_TIERS: tuple[tuple[str, int], ...] = (
+    ("16M", 30),
+    ("8M", 30),
+    ("4M", 24),
+    ("2.5M", 15),
+)
+# Cap all qualities at tier 0 on Wi-Fi so 40M/80M never go over the air.
+WIFI_QUALITY_CEILING: dict[str, int] = {"fast": 0, "balanced": 0, "sharp": 0}
+
+# Adaptive thresholds (ADR-018); read at call time so tests can override them.
+ADAPT_WINDOW = 5               # degrade window (1 Hz samples)
+ADAPT_DEGRADE_AVG = 24.0       # min non-zero mean fps
+ADAPT_DEGRADE_MIN_NONZERO = 3  # min non-zero samples for mean degrade
+ADAPT_DEGRADE_ZEROS = 2        # zero samples after motion to degrade
+ADAPT_RECOVER_MARGIN = 2       # fps under tier cap still counted as full speed
+ADAPT_RECOVER_SECS = 20        # consecutive full-speed seconds to step up
+ADAPT_MIN_CHANGE_SECS = 15.0   # cooldown between tier changes
+FPS_LINE_RE = re.compile(r"^(?:[A-Za-z]+:\s*)?(\d+)\s+fps\b")
+NEW_DISPLAY_ID_RE = re.compile(r"New display:.*?\(id=(\d+)\)")
+BITRATE_RE = re.compile(r"^(\d+(?:\.\d+)?)([KkMm]?)$")
+
+# Permitted config keys; [wifi].host and legacy [dialog] are optional.
 ALLOWED_KEYS: dict[str, Any] = {
     "mode": None,
     "transport": None,
     "quality": None,
     "audio": None,
-    "display": {"width", "height", "dpi"},
-    "wifi": {"adb_port", "host"},
+    "display": {"width", "height", "dpi", "max_fps"},
+    "wifi": {"adb_port", "host", "adaptive", "max_fps", "bitrate"},
     "dialog": {"skip", "last"},
 }
 
@@ -120,7 +162,7 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 
 def check_unknown_keys(data: dict[str, Any], filename: str) -> None:
-    """Reject keys I do not know, so a typo is an error instead of a silent no-op."""
+    """Reject unknown config keys instead of silently ignoring typos."""
     for key, value in data.items():
         if key not in ALLOWED_KEYS:
             print(f"dextro: unknown key {key!r} in {filename}", file=sys.stderr)
@@ -134,7 +176,7 @@ def check_unknown_keys(data: dict[str, Any], filename: str) -> None:
 
 
 def load_config() -> dict[str, Any]:
-    """Load dextro.toml from the repo root and overlay dextro.local.toml if present."""
+    """Load dextro.toml overlaid with dextro.local.toml if present."""
     cfg = deep_merge(DEFAULT_CONFIG, {})
     for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
         if not path.exists():
@@ -153,6 +195,49 @@ def load_config() -> dict[str, Any]:
 
 def is_pos_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def parse_bitrate(value: Any) -> int | None:
+    """Parse "16M" / "2.5M" / "800K" / "4000000" into bits per second; None if invalid."""
+    if not isinstance(value, str):
+        return None
+    match = BITRATE_RE.match(value.strip())
+    if not match:
+        return None
+    factor = {"": 1, "k": 1_000, "m": 1_000_000}[match.group(2).lower()]
+    bps = int(float(match.group(1)) * factor)
+    return bps if bps > 0 else None
+
+
+def ceiling_tier(cfg: dict[str, Any]) -> int:
+    """Best Wi-Fi tier allowed by quality and the [wifi] bitrate/max_fps ceiling."""
+    wifi = cfg["wifi"]
+    cap_bps = parse_bitrate(wifi["bitrate"]) or 0
+    cap_fps = wifi["max_fps"]
+    last = len(WIFI_TIERS) - 1
+    for index, (bitrate, fps) in enumerate(WIFI_TIERS):
+        if (parse_bitrate(bitrate) or 0) <= cap_bps and fps <= cap_fps:
+            return min(max(WIFI_QUALITY_CEILING[cfg["quality"]], index), last)
+    lowest_bitrate, lowest_fps = WIFI_TIERS[-1]
+    print(
+        f"dextro: warning: [wifi] bitrate={wifi['bitrate']!r}/max_fps={cap_fps} is below "
+        f"the lowest tier ({lowest_bitrate}/{lowest_fps}); clamping to {lowest_bitrate}/{lowest_fps}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return last
+
+
+def adaptive_enabled(cfg: dict[str, Any]) -> bool:
+    """Return True when Wi-Fi adaptive supervision is active."""
+    return cfg["transport"] == "wifi" and bool(cfg["wifi"]["adaptive"])
+
+
+def adapt_status_field(cfg: dict[str, Any]) -> str:
+    """The `adapt=` token of --status for a Wi-Fi phone."""
+    bitrate, fps = WIFI_TIERS[ceiling_tier(cfg)]
+    suffix = "ceil" if cfg["wifi"]["adaptive"] else "static"
+    return f"adapt=wifi:{bitrate}/{fps}({suffix})"
 
 
 def parse_resolution(spec: str, default_dpi: int) -> tuple[int, int, int]:
@@ -204,9 +289,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
 
     display = cfg.get("display")
     if not isinstance(display, dict) or not all(
-        is_pos_int(display.get(k)) for k in ("width", "height", "dpi")
+        is_pos_int(display.get(k)) for k in ("width", "height", "dpi", "max_fps")
     ):
-        print("dextro: invalid [display] settings (width, height, dpi must be positive integers)", file=sys.stderr)
+        print(
+            "dextro: invalid [display] settings (width, height, dpi, max_fps must be positive integers)",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     wifi = cfg.get("wifi")
@@ -220,6 +308,24 @@ def validate_config(cfg: dict[str, Any]) -> None:
     host = wifi.get("host")
     if host is not None and (not isinstance(host, str) or not host.strip()):
         print(f"dextro: invalid [wifi].host {host!r}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(wifi.get("adaptive"), bool):
+        print(
+            f"dextro: invalid [wifi].adaptive {wifi.get('adaptive')!r} (expected boolean)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not is_pos_int(wifi.get("max_fps")):
+        print(
+            f"dextro: invalid [wifi].max_fps {wifi.get('max_fps')!r} (expected a positive integer)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if parse_bitrate(wifi.get("bitrate")) is None:
+        print(
+            f"dextro: invalid [wifi].bitrate {wifi.get('bitrate')!r} (expected e.g. \"16M\" or \"2.5M\")",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     dialog = cfg.get("dialog")
@@ -438,6 +544,11 @@ def has_flatpak_usb_grant(flatpak: str | None) -> bool | None:
     return False
 
 
+def _is_superspeed(speed: str) -> bool:
+    """True when the sysfs USB speed (Mb/s) shows a 5 Gb/s or faster link."""
+    return speed.isdigit() and int(speed) >= 5000
+
+
 def format_status(
     cfg: dict[str, Any],
     adb: str | None,
@@ -490,6 +601,9 @@ def format_status(
         dialog_field = f"dialog=skip({last_action})"
 
     def finish(parts: list[str], hint: str | None = None) -> str:
+        # parts[2] is the transport token.
+        if parts[2] == "wifi":
+            parts.append(adapt_status_field(cfg))
         if dialog_field is not None:
             parts.append(dialog_field)
         line = " ".join(parts)
@@ -513,7 +627,11 @@ def format_status(
                     f"Flatpak scrcpy lacks USB access "
                     f"(run: flatpak override --user --device=all {FLATPAK_APP})"
                 )
-            elif is_usb_serial(serial) and has_thunderbolt_dponly(thunderbolt_root):
+            elif (
+                is_usb_serial(serial)
+                and not _is_superspeed(read_usb_speed(props.get("usb")))
+                and has_thunderbolt_dponly(thunderbolt_root)
+            ):
                 hint = (
                     "thunderbolt security is DisplayPort-only: "
                     "set Security Level = No Security in BIOS"
@@ -556,6 +674,12 @@ def format_status(
             )
         else:
             hint = "no Wi-Fi device (enable Wireless debugging on the phone and pair once with adb pair)"
+    elif any(state == "no" and is_usb_serial(serial) for serial, state, _ in devices):
+        # `adb devices` prints "no permissions (...)"; the state token is just "no".
+        hint = (
+            "adb has no permission to open the phone "
+            "(install the udev rule for vendor 04e8 and replug; see docs/usb-bringup.md)"
+        )
     elif has_samsung_usb_device():
         hint = (
             "Samsung USB device present but not in adb "
@@ -616,9 +740,28 @@ def _format_toml_value(value: Any) -> str:
     if isinstance(value, float):
         return repr(value)
     if isinstance(value, str):
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        simple = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+        escaped = "".join(
+            simple.get(ch) or (f"\\u{ord(ch):04x}" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch)
+            for ch in value
+        )
         return f'"{escaped}"'
     raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write text via a 0600 temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def save_wifi_host(serial: str) -> None:
@@ -641,8 +784,13 @@ def save_wifi_host(serial: str) -> None:
                 loaded = tomllib.load(fh)
             if isinstance(loaded, dict):
                 data = loaded
-        except (OSError, tomllib.TOMLDecodeError):
-            data = {}
+        except (OSError, ValueError) as exc:
+            # Never overwrite an unparseable file and lose my edits.
+            print(
+                f"dextro: warning: not saving Wi-Fi host, could not read {LOCAL_CONFIG_PATH.name}: {exc}",
+                file=sys.stderr,
+            )
+            return
 
     wifi = data.get("wifi")
     if not isinstance(wifi, dict):
@@ -669,8 +817,7 @@ def save_wifi_host(serial: str) -> None:
                 lines.append(f"{key} = {_format_toml_value(value)}")
 
     try:
-        LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        LOCAL_CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        atomic_write_text(LOCAL_CONFIG_PATH, "\n".join(lines) + "\n")
     except OSError as exc:
         print(f"dextro: warning: could not write {LOCAL_CONFIG_PATH.name}: {exc}", file=sys.stderr)
 
@@ -815,13 +962,40 @@ def get_device_sdk(adb: str | None, serial: str | None) -> int | None:
     return probe_device_state(adb, serial)[0]
 
 
+def get_phone_serial(adb: str | None, serial: str) -> str:
+    """Return the phone's hardware ro.serialno, falling back to the ADB serial."""
+    if not adb:
+        return serial
+    try:
+        res = subprocess.run(
+            [adb, "-s", serial, "shell", "getprop", "ro.serialno"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        value = res.stdout.strip()
+        if res.returncode == 0 and value:
+            return value
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return serial
+
+
 def build_scrcpy_cmd(
     cfg: dict[str, Any],
     serial: str | None,
     sdk: int | None = None,
+    tier: int | None = None,
 ) -> list[str]:
-    """Derive the complete scrcpy command line from Dextro's three settings."""
-    codec, bitrate, fps = QUALITY_PROFILES[cfg["quality"]]
+    """Build the scrcpy command line from config, serial, SDK, and Wi-Fi tier."""
+    codec = QUALITY_PROFILES[cfg["quality"]][0]
+    if cfg["transport"] == "wifi":
+        bitrate, fps = WIFI_TIERS[ceiling_tier(cfg) if tier is None else tier]
+    else:
+        _codec, bitrate, fps = QUALITY_PROFILES[cfg["quality"]]
+        if cfg["mode"] == "dex":
+            fps = min(fps, cfg["display"]["max_fps"])
     cmd = [
         "flatpak",
         "run",
@@ -830,30 +1004,99 @@ def build_scrcpy_cmd(
         f"--video-bit-rate={bitrate}",
         f"--max-fps={fps}",
     ]
+    if adaptive_enabled(cfg):
+        cmd.append("--print-fps")
     if not cfg["audio"]:
         cmd.append("--no-audio")
     if cfg["mode"] == "dex":
         display = cfg["display"]
         cmd.append(f"--new-display={display['width']}x{display['height']}/{display['dpi']}")
-        # Display 0 and the virtual display share DisplayGroup 0, so the phone's 30 s
-        # screen_off_timeout sleeps DeX too. --stay-awake covers plugged-in USB only;
-        # --screen-off-timeout=600 matches Samsung's external_display_screen_timeout
-        # (10 min) and covers both USB and battery Wi-Fi. Both restore on-device in
-        # scrcpy-server on exit.
+        # Virtual display shares DisplayGroup 0's timeout; --stay-awake is USB-only, timeout covers Wi-Fi.
         cmd.append("--stay-awake")
         cmd.append("--screen-off-timeout=600")
-        # Android 17 / One UI 9 (SDK 37+) needs --vd-desktop-mode so WMShell marks the
-        # virtual display desktop-first with freeform desks. Never pass
-        # --no-vd-system-decorations: it breaks SecondaryLauncher / DexTaskbarWindow.
+        # SDK 37+ requires --vd-desktop-mode; never pass --no-vd-system-decorations (breaks DeX taskbar).
         if sdk is not None and sdk >= MIN_DESKTOP_MODE_SDK:
             cmd.append("--vd-desktop-mode")
-        # Hardcoded to hide (not local or fallback) because I type on my Linux keyboard
-        # and do not want the Android soft keyboard covering DeX or popping up on Display 0;
-        # not worth adding a config key for.
+        # Keep the Android soft keyboard off DeX and Display 0 while I type from Linux.
         cmd.append("--display-ime-policy=hide")
     if serial:
         cmd.extend(["-s", serial])
     return cmd
+
+
+def next_tier(
+    tier: int,
+    ceiling: int,
+    samples: Sequence[int | float],
+    since_last_change: float,
+) -> int:
+    """Return the next Wi-Fi tier (at most one step) from recent 1 Hz fps samples."""
+    last = len(WIFI_TIERS) - 1
+    ceiling = min(max(ceiling, 0), last)
+    tier = min(max(tier, ceiling), last)
+    if since_last_change < ADAPT_MIN_CHANGE_SECS:
+        return tier
+    tier_fps = WIFI_TIERS[tier][1]
+    motion_floor = tier_fps - ADAPT_RECOVER_MARGIN
+
+    if tier < last and len(samples) >= ADAPT_WINDOW:
+        window = list(samples)[-ADAPT_WINDOW:]
+        nonzero = [s for s in window if s > 0]
+        if nonzero:
+            # Clamp degrade threshold under the tier's own fps cap.
+            threshold = min(ADAPT_DEGRADE_AVG, motion_floor)
+            low_nonzero_mean = (
+                len(nonzero) >= ADAPT_DEGRADE_MIN_NONZERO
+                and (sum(nonzero) / len(nonzero)) < threshold
+            )
+            motion_then_stall = (
+                any(s >= motion_floor for s in window)
+                and window.count(0) >= ADAPT_DEGRADE_ZEROS
+            )
+            if low_nonzero_mean or motion_then_stall:
+                return tier + 1
+
+    if tier > ceiling and len(samples) >= ADAPT_RECOVER_SECS:
+        recent = list(samples)[-ADAPT_RECOVER_SECS:]
+        if all(s >= motion_floor for s in recent):
+            return tier - 1
+    return tier
+
+
+class AdaptController:
+    """Feeds fps samples to next_tier() and remembers when the tier last changed."""
+
+    def __init__(self, ceiling: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self.ceiling = ceiling
+        self.tier = ceiling
+        self._clock = clock
+        self._samples: deque[int] = deque(maxlen=max(ADAPT_WINDOW, ADAPT_RECOVER_SECS))
+        self._changed_at = clock()
+
+    def restart(self) -> None:
+        """Reset samples and cooldown for a fresh scrcpy run."""
+        self._samples.clear()
+        self._changed_at = self._clock()
+
+    def feed(self, fps: int) -> int | None:
+        """Record one sample; return the new tier when it changes, else None."""
+        self._samples.append(fps)
+        samples = list(self._samples)
+        now = self._clock()
+        new = next_tier(self.tier, self.ceiling, samples, now - self._changed_at)
+        if new == self.tier:
+            return None
+        span = samples[-ADAPT_WINDOW:] if new > self.tier else samples[-ADAPT_RECOVER_SECS:]
+        avg = sum(span) / len(span)
+        print(
+            f"dextro: adapt: tier {self.tier} -> {new} (avg {avg:.1f} fps)",
+            file=sys.stderr,
+            flush=True,
+        )
+        self.tier = new
+        self._changed_at = now
+        self._samples.clear()
+        return new
 
 
 def note_wifi_stay_awake(cfg: dict[str, Any]) -> None:
@@ -881,12 +1124,105 @@ def session_lock_path(mode: str, env: Mapping[str, str] | None = None) -> Path:
     return base / f"dextro-{mode}.lock"
 
 
+def session_file_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return the active session metadata file path under XDG_RUNTIME_DIR or /tmp."""
+    environ = os.environ if env is None else env
+    runtime_dir = environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and os.path.isdir(runtime_dir):
+        base = Path(runtime_dir)
+    else:
+        base = Path("/tmp")
+    return base / "dextro-session.json"
+
+
+def _atomic_write_private(path: Path, text: str) -> None:
+    """Atomically write text with 0600 permissions and O_NOFOLLOW."""
+    atomic_write_text(path, text)
+
+
+class SessionRecord:
+    """Tracks the running session's JSON file so dextro-watch avoids cross-transport re-prompts."""
+
+    def __init__(
+        self,
+        phone: str,
+        transport: str,
+        mode: str,
+        path: Path | None = None,
+    ) -> None:
+        self.path = path if path is not None else session_file_path()
+        self.pid = os.getpid()
+        self.data: dict[str, Any] = {
+            "phone": phone,
+            "transport": transport,
+            "mode": mode,
+            "display": 0 if mode == "mirror" else None,
+            "pid": self.pid,
+            "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        }
+
+    def write(self) -> None:
+        try:
+            _atomic_write_private(self.path, json.dumps(self.data) + "\n")
+        except OSError as exc:
+            print(f"dextro: warning: could not write {self.path}: {exc}", file=sys.stderr)
+
+    def update(self, *, mode: str | None = None, display: int | None = None) -> None:
+        changed = False
+        if mode is not None and self.data.get("mode") != mode:
+            self.data["mode"] = mode
+            changed = True
+        if display is not None and self.data.get("display") != display:
+            self.data["display"] = display
+            changed = True
+        if changed:
+            self.write()
+
+    def remove(self) -> None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            current = json.loads(raw)
+        except (OSError, ValueError):
+            current = None
+        if isinstance(current, dict) and current.get("pid") != self.pid:
+            return
+        with contextlib.suppress(OSError):
+            self.path.unlink()
+
+
+@contextlib.contextmanager
+def active_session_file(
+    phone: str,
+    transport: str,
+    mode: str,
+    path: Path | None = None,
+) -> Iterator[SessionRecord]:
+    """Write dextro-session.json when a session starts and remove it on clean exit."""
+    record = SessionRecord(phone=phone, transport=transport, mode=mode, path=path)
+    record.write()
+    try:
+        yield record
+    finally:
+        record.remove()
+
+
+def parse_new_display_id(line: str) -> int | None:
+    """Extract the virtual display id from scrcpy's `New display: ... (id=N)` line."""
+    match = NEW_DISPLAY_ID_RE.search(line)
+    return int(match.group(1)) if match else None
+
+
 @contextlib.contextmanager
 def acquire_session_lock(mode: str, lock_path: Path | None = None) -> Iterator[Path]:
     """Acquire a non-blocking exclusive flock for this mode and release it on exit."""
     path = lock_path if lock_path is not None else session_lock_path(mode)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # O_NOFOLLOW: the /tmp fallback is a predictable name in a shared directory.
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        print(f"dextro: cannot open lock file {path}: {exc}", file=sys.stderr)
+        sys.exit(2)
     locked = False
     try:
         try:
@@ -986,7 +1322,7 @@ def _was_externally_stopped(returncode: int, stopper: SignalStopper) -> bool:
 
 
 def run_mirror(cmd: list[str], stopper: SignalStopper) -> int:
-    """Launch scrcpy directly with inherited stdio so I see logs and the window."""
+    """Run scrcpy with inherited stdio until exit or signal."""
     proc = subprocess.Popen(cmd)
     selector = selectors.DefaultSelector()
     selector.register(stopper.wakeup_fd, selectors.EVENT_READ)
@@ -1006,6 +1342,7 @@ def run_dex_with_fallback(
     serial: str,
     stopper: SignalStopper,
     sdk: int | None = None,
+    session: SessionRecord | None = None,
 ) -> int:
     """Launch DeX mode and fall back to mirror if the virtual display fails to start."""
     dex_cmd = build_scrcpy_cmd(cfg, serial, sdk=sdk)
@@ -1054,9 +1391,15 @@ def run_dex_with_fallback(
                     line, buf = buf.split("\n", 1)
                     if "New display:" in line:
                         saw_new_display = True
+                        display_id = parse_new_display_id(line)
+                        if session is not None and display_id is not None:
+                            session.update(display=display_id)
             if eof:
                 if "New display:" in buf:
                     saw_new_display = True
+                    display_id = parse_new_display_id(buf)
+                    if session is not None and display_id is not None:
+                        session.update(display=display_id)
                 break
             if proc.poll() is not None and not events:
                 break
@@ -1075,10 +1418,161 @@ def run_dex_with_fallback(
     dex_failed = (not saw_new_display) or (returncode != 0 and elapsed < DEX_FAIL_WINDOW_SECS)
     if dex_failed:
         print("dextro: DeX did not start, falling back to mirror", file=sys.stderr, flush=True)
+        if session is not None:
+            session.update(mode="mirror", display=0)
         mirror_cfg = dict(cfg, mode="mirror")
         return run_mirror(build_scrcpy_cmd(mirror_cfg, serial), stopper)
 
     return returncode
+
+
+def _open_supervised_pty() -> tuple[int, int] | None:
+    """Open a PTY for scrcpy so `--print-fps` flushes every second instead of block-buffering."""
+    try:
+        master_fd, slave_fd = pty.openpty()
+    except OSError:
+        return None
+    try:
+        attrs = termios.tcgetattr(slave_fd)
+        attrs[1] &= ~termios.ONLCR  # keep plain LF when forwarding stdout
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+    except termios.error:
+        pass
+    return master_fd, slave_fd
+
+
+def run_supervised(
+    cmd: list[str],
+    stopper: SignalStopper,
+    controller: AdaptController,
+    session: SessionRecord | None = None,
+) -> tuple[str, int, bool, float]:
+    """Run scrcpy under the adaptive controller; return (outcome, rc, saw_new_display, elapsed)."""
+    start = time.monotonic()
+    saw_new_display = False
+    controller.restart()
+
+    pty_pair = _open_supervised_pty()
+    master_fd: int | None = None
+    if pty_pair is not None:
+        master_fd, slave_fd = pty_pair
+        try:
+            proc = subprocess.Popen(cmd, stdout=slave_fd, stderr=slave_fd)
+        except BaseException:
+            os.close(master_fd)
+            os.close(slave_fd)
+            raise
+        os.close(slave_fd)
+        out_fd = master_fd
+    else:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdout is not None
+        out_fd = proc.stdout.fileno()
+    os.set_blocking(out_fd, False)
+
+    selector = selectors.DefaultSelector()
+    selector.register(out_fd, selectors.EVENT_READ, data="out")
+    selector.register(stopper.wakeup_fd, selectors.EVENT_READ, data="sig")
+
+    buf = ""
+    outcome = "exit"
+    try:
+        while outcome == "exit":
+            if stopper.received_signal is not None:
+                stop_scrcpy_child(proc)
+                return "signal", 128 + stopper.received_signal, saw_new_display, 0.0
+
+            events = selector.select(timeout=0.2)
+            eof = False
+            for key, _ in events:
+                if key.data == "sig":
+                    stop_scrcpy_child(proc)
+                    assert stopper.received_signal is not None
+                    return "signal", 128 + stopper.received_signal, saw_new_display, 0.0
+                try:
+                    chunk = os.read(out_fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        eof = True
+                        break
+                    raise
+                if not chunk:
+                    eof = True
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                buf += text
+                lines = re.split(r"[\r\n]", buf)
+                buf = lines.pop()
+                for line in lines:
+                    if "New display:" in line:
+                        saw_new_display = True
+                        display_id = parse_new_display_id(line)
+                        if session is not None and display_id is not None:
+                            session.update(display=display_id)
+                    match = FPS_LINE_RE.match(line.strip())
+                    if match and controller.feed(int(match.group(1))) is not None:
+                        outcome = "retier"
+                        break
+                if outcome == "retier":
+                    break
+            if outcome == "retier":
+                stop_scrcpy_child(proc)
+                break
+            if eof:
+                if "New display:" in buf:
+                    saw_new_display = True
+                    display_id = parse_new_display_id(buf)
+                    if session is not None and display_id is not None:
+                        session.update(display=display_id)
+                break
+            if proc.poll() is not None and not events:
+                break
+    finally:
+        selector.close()
+        if master_fd is not None:
+            os.close(master_fd)
+        elif proc.stdout is not None:
+            proc.stdout.close()
+
+    returncode = proc.wait()
+    return outcome, returncode, saw_new_display, time.monotonic() - start
+
+
+def run_adaptive(
+    cfg: dict[str, Any],
+    serial: str,
+    stopper: SignalStopper,
+    sdk: int | None = None,
+    session: SessionRecord | None = None,
+) -> int:
+    """Supervise Wi-Fi scrcpy across tier changes and DeX-to-mirror fallback."""
+    controller = AdaptController(ceiling_tier(cfg))
+    run_cfg = cfg
+    while True:
+        cmd = build_scrcpy_cmd(run_cfg, serial, sdk=sdk, tier=controller.tier)
+        outcome, returncode, saw_new_display, elapsed = run_supervised(
+            cmd, stopper, controller, session=session
+        )
+        if outcome == "signal":
+            return returncode
+        if outcome == "retier":
+            continue
+        if _was_externally_stopped(returncode, stopper):
+            return 128 + stopper.received_signal if stopper.received_signal is not None else returncode
+        if run_cfg["mode"] == "dex" and (
+            (not saw_new_display) or (returncode != 0 and elapsed < DEX_FAIL_WINDOW_SECS)
+        ):
+            print("dextro: DeX did not start, falling back to mirror", file=sys.stderr, flush=True)
+            if session is not None:
+                session.update(mode="mirror", display=0)
+            run_cfg = dict(cfg, mode="mirror")
+            continue
+        return returncode
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1097,6 +1591,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--resolution",
         metavar="WxH[@DPI]",
         help="Override DeX display resolution for this run without saving (e.g. 1920x1080@240 or 1920x1080).",
+    )
+    parser.add_argument(
+        "--no-adaptive",
+        action="store_true",
+        help="Wi-Fi only: keep the ceiling tier instead of stepping the bitrate with throughput.",
     )
     parser.add_argument(
         "--print-cmd",
@@ -1123,7 +1622,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg["quality"] = args.quality
     if args.resolution is not None:
         width, height, dpi = parse_resolution(args.resolution, cfg["display"]["dpi"])
-        cfg["display"] = {"width": width, "height": height, "dpi": dpi}
+        cfg["display"] = dict(cfg["display"], width=width, height=height, dpi=dpi)
+    if args.no_adaptive:
+        cfg["wifi"] = dict(cfg["wifi"], adaptive=False)
     validate_config(cfg)
 
     adb = find_tool("adb", "/usr/sbin/adb")
@@ -1158,20 +1659,26 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     sys.exit(2)
 
+            phone_serial = get_phone_serial(adb, serial)
             stopper = SignalStopper()
             stopper.install()
             try:
-                if cfg["mode"] == "dex":
-                    note_wifi_stay_awake(cfg)
-                    sdk, is_locked = probe_device_state(adb, serial)
-                    if is_locked:
-                        print(
-                            "dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    return run_dex_with_fallback(cfg, serial, stopper, sdk=sdk)
-                return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
+                with active_session_file(phone_serial, cfg["transport"], cfg["mode"]) as session:
+                    if cfg["mode"] == "dex":
+                        note_wifi_stay_awake(cfg)
+                        sdk, is_locked = probe_device_state(adb, serial)
+                        if is_locked:
+                            print(
+                                "dextro: the phone is locked; Android does not start display apps while locked — unlock it to see DeX",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if adaptive_enabled(cfg):
+                            return run_adaptive(cfg, serial, stopper, sdk=sdk, session=session)
+                        return run_dex_with_fallback(cfg, serial, stopper, sdk=sdk, session=session)
+                    if adaptive_enabled(cfg):
+                        return run_adaptive(cfg, serial, stopper, session=session)
+                    return run_mirror(build_scrcpy_cmd(cfg, serial), stopper)
             finally:
                 stopper.close()
     except SessionLockError:

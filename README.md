@@ -27,7 +27,7 @@ quality = "sharp"     # "fast" | "balanced" | "sharp"
 audio = false
 ```
 
-Everything the wrapper derives from those values is documented in [docs/decisions.md](docs/decisions.md) (ADR-005).
+Everything the wrapper derives from those values is documented in [docs/decisions.md](docs/decisions.md) (ADR-005). For every config key, file path, and CLI override, see [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Requirements
 
@@ -36,6 +36,24 @@ Everything the wrapper derives from those values is documented in [docs/decision
 - `scrcpy` 5.x from Flatpak (`com.genymobile.scrcpy`).
 - `zenity` for the plug-in dialog.
 - USB debugging enabled on the phone, and the RSA prompt accepted once.
+
+## Verify your download
+
+I publish a `SHA256SUMS` file alongside the tarball and AppImage on each GitHub release page. Download `SHA256SUMS` into the same folder as the asset and check it before running anything:
+
+```bash
+# Linux (add --ignore-missing if you only downloaded one asset)
+sha256sum -c SHA256SUMS
+
+# macOS
+shasum -a 256 -c SHA256SUMS
+```
+
+On Windows (PowerShell), compare the hash against the matching line in `SHA256SUMS`:
+
+```powershell
+Get-FileHash <file> -Algorithm SHA256
+```
 
 ## Credits
 

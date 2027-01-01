@@ -115,6 +115,47 @@ Three small operational fixes fell out of the hardware regression pass (`docs/re
 
 I would revisit these if I later collapse the lock to one file across both modes, add a lock-state hint to `--status`, or introduce a `--config` CLI flag.
 
+## ADR-016 — The watcher always names the transport of the phone that triggered the dialog
+
+`bin/dextro-watch` used to pass `--transport wifi` only for Wi-Fi serials and left USB launches to the config default. With `transport = "wifi"` saved in `dextro.local.toml`, a freshly plugged USB phone was therefore launched over Wi-Fi. `dispatch_action` now always passes `--transport usb` or `--transport wifi`, derived from the serial that opened the dialog, so a saved transport never overrides the phone I actually plugged in. The same pass hardened `dextro.local.toml` handling: an unparsable file is no longer rewritten (the save is skipped with a warning), and writes go through a temp file plus `os.replace`.
+
+I would revisit this if I add a "prefer Wi-Fi even when plugged in" option.
+
 ## ADR-017 — The plug-in dialog is never skipped
 
 I removed the "Always run last choice and skip this dialog" row and the `[dialog].skip` bypass from `bin/dextro-watch` (superseding that part of ADR-012) and shrank the mode and resolution dialogs (`320×200` and `360×300`). Every device arrival now opens the dialog directly, never writes `[dialog]` on a normal choice, and ignores any leftover `[dialog].skip = true` in `dextro.local.toml` while keeping config parsing tolerant. I would revisit this only if I later remember the last choice solely for pre-selection without skipping the prompt.
+
+## ADR-018 — Wi-Fi adaptive tier ladder without a frame buffer
+
+My motion measurements ([measurements-motion.md](measurements-motion.md)) showed that sending USB bitrates (`40M/60` or `80M/60`) over Wi-Fi collapses throughput under TCP backpressure (7.50 fps at 40 Mbit/s, 4.35 fps at 80 Mbit/s on 2.4 GHz), while USB 2.0 holds steady 60 fps across `balanced` and `sharp`. Instead of forcing myself to switch `quality` by hand every time I use Wi-Fi, I cap `transport = "wifi"` to a four-step H.265 tier ladder and adapt automatically inside `bin/dextro`:
+
+| tier | bitrate | max-fps |
+|---|---|---|
+| 0 | `16M` | `30` |
+| 1 | `8M` | `30` |
+| 2 | `4M` | `24` |
+| 3 | `2.5M` | `15` |
+
+- **Ceiling and USB isolation:** New `[wifi]` keys (`adaptive = true`, `max_fps = 30`, `bitrate = "16M"`) set the Wi-Fi ceiling; `fast`, `balanced`, and `sharp` all map to tier 0 (`16M/30`) on Wi-Fi so `balanced` or `sharp` never sends 40 Mbit/s or 80 Mbit/s over the air. Lowering `[wifi].bitrate` or `[wifi].max_fps` lowers the ceiling tier; `--no-adaptive` (or `[wifi].adaptive = false`) keeps the ceiling tier statically. `transport = "usb"` is unchanged (`16M/30`, `40M/60`, `80M/60`) and ignores `[wifi].adaptive`. `dextro --status` prints `adapt=wifi:<bitrate>/<fps>(ceil|static)` for Wi-Fi links.
+- **No frame buffer:** I deliberately do not expose or pass `scrcpy`'s `--video-buffer`: buffering frames adds interactive latency, whereas stepping the bitrate/fps ladder relieves congestion at the encoder.
+- **Supervision loop and pure decision function:** When adaptive is active, `bin/dextro` adds `--print-fps` and runs `scrcpy` attached to a PTY (falling back to a pipe if PTY allocation fails) so `scrcpy` 5.2 line-buffers its per-second `INFO: <n> fps` lines instead of holding them in a stdio block buffer. The pure function `next_tier(tier, ceiling, samples, since_last_change)` owns every transition:
+  - degrade one tier when the last 5 samples average below 24 fps (clamped to `tier_max_fps - 2` on sub-30 fps tiers so tier 2 at 24 fps does not falsely degrade while healthy) or contain at least 2 zeros;
+  - recover one tier when samples stay at or above `tier_max_fps - 2` for 20 continuous seconds;
+  - at most one tier change every 15 seconds, never above the ceiling tier and never below tier 3.
+- **Clean relaunch:** Stepping tiers calls the existing `stop_scrcpy_child` cleanup path (so `scrcpy-server` restores phone timeout settings on exit) and relaunches `scrcpy` with the same mode, resolution, codec, audio, and DeX flags at the new bitrate/fps, logging `dextro: adapt: tier <a> -> <b> (avg <x.y> fps)` to stderr while keeping the session lock held.
+- **Measurement plan (not executed here):** When I next test live on the Galaxy S25 Ultra over Wi-Fi, I will run the animated canvas workload from [measurements-motion.md](measurements-motion.md) with `dextro --transport wifi --mode dex` to confirm (1) live `INFO: <n> fps` delivery through the PTY, (2) tier step-down under congestion and step-up when congestion clears, and (3) whether an idle DeX desktop emitting `0 fps` causes unwanted tier drops in daily desk use.
+
+I would revisit the zero-sample degrade rule if an idle desktop (which stops emitting frames at 0 fps in `scrcpy`) causes noticeable relaunch flicker when I start typing again, or switch to in-band encoder reconfiguration if a future `scrcpy` release supports live bitrate changes without restarting the window.
+
+**Amendment:** An idle DeX screen emits `0 fps`, so `next_tier` now treats an all-zero 5-sample window as idle (no change); it degrades only when at least 3 non-zero samples average below the threshold (24 fps, or `tier_max_fps - 2` on sub-30 fps tiers) or when the window had motion (`>= tier_max_fps - 2`) alongside at least 2 zeros (motion then stall). `[wifi]` values below the lowest tier (`2.5M` / `15`) clamp to tier 3 with a one-line stderr warning.
+
+## ADR-019 — Dialog sizing, two-step FPS picker, Wi-Fi-safe resolutions, and active-session suppression
+
+Four small UX issues turned up when using the plug-in dialog across USB and Wi-Fi:
+
+- **Dialog sizing without saved geometry:** At `320×200`, the mode picker clipped its third row (`Charge & transfer only`), and at `360×300`, the resolution picker clipped the `Note` column (`phone aspect` next to `2400x1080 @ 280`). I raised `show_dialog` to `340×300` and `show_resolution_dialog` to `420×320`. Zenity lets me resize any open window, and because each prompt launches a fresh Zenity process with these fixed defaults, it returns to the default size next time — I deliberately do not persist window geometry.
+- **Second radiolist for FPS + per-transport `max_fps`:** I chose a second short radiolist (`show_fps_dialog`, `340×260`, offering `30 fps` and `60 fps` on USB and `[wifi].max_fps` capped at `30 fps` on Wi-Fi) after the resolution picker rather than adding another column to `show_resolution_dialog`. In a Zenity radiolist, only one row can be selected at a time, so letting me pick resolution and frame rate independently in a single dialog would require multiplying every resolution by every frame rate (10 rows on USB) and reintroducing clipping. The dialog saves the FPS choice into the table of the transport that opened it (`[display].max_fps`, default `60`, for USB; `[wifi].max_fps`, default `30`, for Wi-Fi), so picking `30 fps` over Wi-Fi never preselects `30` for USB next time. `bin/dextro` resolves USB DeX FPS from `[display].max_fps` (without raising a lower quality profile such as `fast` at `30`) and Wi-Fi FPS from `[wifi].max_fps` (clamped to the tier ladder).
+- **Wi-Fi-safe resolution list:** High-pixel DeX geometries (`1920x1080 @ 240`, `2400x1080 @ 280`) saturate Wi-Fi even under the adaptive bitrate ladder. When the triggering serial is a Wi-Fi serial, `show_resolution_dialog` offers only `1440x900 @ 240`, `1280x800 @ 240`, and `1600x900 @ 240` (defaulting to `1280x800 @ 240` if nothing Wi-Fi-safe is saved in `dextro.local.toml`). USB keeps all five presets.
+- **Active session file (`dextro-session.json`) and cross-transport suppression:** Plugging in a USB cable to charge or tether while DeX is already streaming over Wi-Fi used to pop the mode dialog for the same phone. `bin/dextro` now writes `$XDG_RUNTIME_DIR/dextro-session.json` (fallback `/tmp/dextro-session.json`, atomic `0600` with `O_NOFOLLOW`) once a session actually starts, recording `phone` (`ro.serialno`), `transport`, `mode`, `display` (updated with the virtual display ID when `scrcpy` logs `New display: ... (id=N)`, or `0` in mirror mode), `pid`, and UTC ISO `started` time, and removes it on clean exit. On an arrival event, `bin/dextro-watch` checks this file (ignoring missing, malformed, or stale dead-PID files): if an active session exists for the same phone on the **other** transport, it suppresses the prompt and logs `<serial>: session active over <transport> — no prompt`. Same-transport launches still go through the normal single-instance lock (`exit 4`), a different phone still prompts, and once the session ends the next arrival prompts again.
+
+I would revisit the two-step DeX picker if I later move off Zenity to a small GTK/Adwaita dialog that can hold resolution and FPS controls side by side in one window, or extend `dextro-session.json` to a per-phone map if I ever stream two phones concurrently.

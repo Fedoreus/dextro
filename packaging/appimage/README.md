@@ -34,6 +34,13 @@ chmod +x ~/.local/share/dextro-tools/appimagetool-x86_64.AppImage
 `~/.local/share/dextro-tools/appimagetool-${ARCH}.AppImage`, and passes
 `--appimage-extract-and-run` when invoking an `.AppImage` tool binary.
 
+Once both the tarball (`./packaging/build-tarball.sh`) and the AppImage are in
+`dist/`, I generate `dist/SHA256SUMS` from the repo root:
+
+```bash
+./packaging/build-checksums.sh
+```
+
 To run without FUSE:
 
 ```bash
