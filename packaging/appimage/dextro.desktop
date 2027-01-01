@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Dextro
-Comment=Run Samsung DeX or screen mirroring over scrcpy
-Exec=dextro
+Comment=Galaxy DeX on the Linux monitor over USB-C
+Exec=dextro-watch --once
 Icon=dextro
 Categories=Utility;
-Terminal=true
+Terminal=false
+StartupNotify=false

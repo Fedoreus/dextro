@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Dextro
+Comment=Galaxy DeX on the Linux monitor over USB-C
+Exec=dextro-watch --once
+Icon=dextro
+Categories=Utility;
+Terminal=false
+StartupNotify=false

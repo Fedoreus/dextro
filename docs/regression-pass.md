@@ -1,6 +1,6 @@
 # Hardware regression pass
 
-Regression pass against my attached Galaxy S25 Ultra (`SM-S938B`, Android 17 / One UI `90000`, USB serial `R5GX4K1AB2CD` on `usb:1-4`, Wi-Fi mDNS `adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp` / `192.168.1.50:33599`) on Bluefin 45 (Wayland, `com.genymobile.scrcpy` 5.2 via Flatpak).
+Regression pass against my attached Galaxy S25 Ultra (`SM-S938B`, Android 17 / One UI `90000`, USB serial `R5GX4K1AB2CD` on `usb:1-4`, Wi-Fi mDNS `adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp` / `192.0.2.10:5556`) on Bluefin 45 (Wayland, `com.genymobile.scrcpy` 5.2 via Flatpak).
 
 Baseline phone settings before starting:
 
@@ -21,7 +21,7 @@ Baseline lock state before starting: the phone was already locked and dozing (`d
 | 4 | Launch while a scrcpy is already running | FAIL | First opened `[server] INFO: New display: 1440x900/240 (id=58)`; second also launched `[server] INFO: New display: 1440x900/240 (id=59)`; when the second exited, its `flatpak kill com.genymobile.scrcpy` killed the first instance and made the first wrapper log `dextro: DeX did not start, falling back to mirror` |
 | 5 | Mirror fallback forced | PASS | Live `--quality fast`: `[server] INFO: New display: 1440x900/240 (id=60)` (`30000`/`0` restored); stubbed `flatpak` DeX failure: `dextro: DeX did not start, falling back to mirror` → `[stub] MIRROR_RUN: run com.genymobile.scrcpy --video-codec=h265 --video-bit-rate=16M --max-fps=30 --no-audio -s R5GX4K1AB2CD` (`rc=0`) |
 | 6 | Phone locked | PASS (recorded; unlock needs-human) | `[server] INFO: New display: 1440x900/240 (id=61)` created while `deviceLocked=1`, `mWakefulness=Dozing`, but Display 61 stayed `mSleeping=true`, `mCurrentFocus=null`, `state OFF`; post-run `30000`/`0` restored and phone stayed dozing with no PIN prompt woken |
-| 7 | Wi-Fi transport | PASS | Status: `dextro: SM_S938B wifi adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp quality=sharp mode=dex res=1440x900@240` (`rc=0`); 10 s mirror: `INFO: --> (tcpip) 192.168.1.50:33599 device SM_S938B`, `INFO: Video decoding: vaapi`, `INFO: Texture (VA-API): 1080x2340`; `disconnected 192.168.1.50:33599`, `30000`/`0` restored |
+| 7 | Wi-Fi transport | PASS | Status: `dextro: SM_S938B wifi adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp quality=sharp mode=dex res=1440x900@240` (`rc=0`); 10 s mirror: `INFO: --> (tcpip) 192.0.2.10:5556 device SM_S938B`, `INFO: Video decoding: vaapi`, `INFO: Texture (VA-API): 1080x2340`; `disconnected 192.0.2.10:5556`, `30000`/`0` restored |
 | 8 | USB debugging prompt pending | needs-human (stub tests PASS) | RSA key not revoked; `python3 -m unittest discover -s tests -v` passed `Ran 73 tests in 56.935s` (`OK`), including `test_resolve_device_unauthorized_usb_explains_prompt`, `test_unauthorized_usb_status_emits_hint`, and three `WatchTests` unauthorized dialog tests |
 
 ## Scenario details
@@ -87,9 +87,9 @@ Physical unplug of the cable remains a manual check to exercise the real sysfs d
 
 - `bin/dextro --status --transport wifi` → `dextro: SM_S938B wifi adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp quality=sharp mode=dex res=1440x900@240` (`rc=0`).
 - `timeout -k 5 10 bin/dextro --mode mirror --transport wifi`:
-  - Fell back from stale port `35519` in `dextro.local.toml` to mDNS discovery (`192.168.1.50:33599`), connected via ADB, and updated `[wifi].adb_port = 33599` in `dextro.local.toml`.
-  - Opened mirror stream with hardware VA-API decode: `INFO: --> (tcpip) 192.168.1.50:33599 device SM_S938B`, `INFO: Video decoding: vaapi`, `INFO: Texture (VA-API): 1080x2340` (`rc=124`).
-- Cleanup: `adb disconnect 192.168.1.50:33599` → `disconnected 192.168.1.50:33599`; `flatpak ps` clean; `screen_off_timeout=30000`, `stay_on_while_plugged_in=0`.
+  - Fell back from stale port `5555` in `dextro.local.toml` to mDNS discovery (`192.0.2.10:5556`), connected via ADB, and updated `[wifi].adb_port = 5556` in `dextro.local.toml`.
+  - Opened mirror stream with hardware VA-API decode: `INFO: --> (tcpip) 192.0.2.10:5556 device SM_S938B`, `INFO: Video decoding: vaapi`, `INFO: Texture (VA-API): 1080x2340` (`rc=124`).
+- Cleanup: `adb disconnect 192.0.2.10:5556` → `disconnected 192.0.2.10:5556`; `flatpak ps` clean; `screen_off_timeout=30000`, `stay_on_while_plugged_in=0`.
 
 ### 8. USB debugging prompt pending
 

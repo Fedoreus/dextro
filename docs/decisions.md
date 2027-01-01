@@ -114,3 +114,7 @@ Three small operational fixes fell out of the hardware regression pass (`docs/re
 - **AppImage config lookup:** Inside an AppImage, `__file__` lives under the read-only/ephemeral AppDir where the bundled `dextro.toml` sits. When `APPIMAGE` is set in the environment, I resolve `CONFIG_DIR` to `$XDG_CONFIG_HOME/dextro` (default `~/.config/dextro`), read `dextro.toml` from there with the bundled copy as fallback, and read/write `dextro.local.toml` under `CONFIG_DIR`. Outside an AppImage, repo checkouts continue to read from the repo root.
 
 I would revisit these if I later collapse the lock to one file across both modes, add a lock-state hint to `--status`, or introduce a `--config` CLI flag.
+
+## ADR-017 — The plug-in dialog is never skipped
+
+I removed the "Always run last choice and skip this dialog" row and the `[dialog].skip` bypass from `bin/dextro-watch` (superseding that part of ADR-012) and shrank the mode and resolution dialogs (`320×200` and `360×300`). Every device arrival now opens the dialog directly, never writes `[dialog]` on a normal choice, and ignores any leftover `[dialog].skip = true` in `dextro.local.toml` while keeping config parsing tolerant. I would revisit this only if I later remember the last choice solely for pre-selection without skipping the prompt.

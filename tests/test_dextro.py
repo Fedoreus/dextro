@@ -101,12 +101,22 @@ elif "getprop" in args:
     elif prop == "ro.product.model":
         if cfg.get("model_fail"):
             sys.exit(1)
-        print(cfg.get("model", "SM-S938B"))
+        serial_arg = args[args.index("-s") + 1] if "-s" in args else ""
+        model = cfg.get("model", "SM-S938B")
+        if isinstance(model, dict):
+            print(model.get(serial_arg, "SM-S938B"))
+        else:
+            print(model)
     else:
         n = bump("getprop")
         if n < cfg.get("getprop_fail_first", 0):
             sys.exit(1)
-        print(cfg.get("serialno", "PHONE1"))
+        serial_arg = args[args.index("-s") + 1] if "-s" in args else ""
+        serialno = cfg.get("serialno", "PHONE1")
+        if isinstance(serialno, dict):
+            print(serialno.get(serial_arg, serial_arg))
+        else:
+            print(serialno)
 '''
 
 FLATPAK_STUB = r'''#!/usr/bin/env python3
@@ -1098,14 +1108,28 @@ class WatchTests(SandboxCase):
         zen = sb.events("zenity")
         self.assertEqual(len(zen), 2)
         argv = zen[0]["argv"]
-        self.assertIn("--width=460", argv)
-        self.assertIn("--height=300", argv)
+        self.assertIn("--width=320", argv)
+        self.assertIn("--height=200", argv)
+        self.assertIn("--title", argv)
+        self.assertEqual(argv[argv.index("--title") + 1], "Dextro")
         self.assertIn("--ok-label=Start", argv)
         self.assertIn("--cancel-label=Dismiss", argv)
+        self.assertIn("--print-column=2", argv)
         self.assertIn("SM-S938B connected via USB", argv)
-        self.assertIn("Always run last choice (dex) and skip this dialog", argv)
+        self.assertIn("DeX desktop on this screen", argv)
+        self.assertIn("Mirror phone screen", argv)
+        self.assertIn("Charge & transfer only", argv)
+        self.assertFalse(any("Always run last choice" in tok or "skip this dialog" in tok for tok in argv))
         self.assertFalse(any("[ ]" in tok for tok in argv))
         res_argv = zen[1]["argv"]
+        self.assertIn("--width=360", res_argv)
+        self.assertIn("--height=300", res_argv)
+        self.assertIn("--title", res_argv)
+        self.assertEqual(res_argv[res_argv.index("--title") + 1], "Dextro")
+        self.assertIn("--ok-label=Start", res_argv)
+        self.assertIn("--cancel-label=Dismiss", res_argv)
+        self.assertIn("--print-column=2", res_argv)
+        self.assertIn("Note", res_argv)
         self.assertIn("Choose DeX display resolution (SM-S938B, USB)", res_argv)
         for preset in (
             "1440x900 @ 240",
@@ -1118,7 +1142,7 @@ class WatchTests(SandboxCase):
         idx = res_argv.index("1440x900 @ 240")
         self.assertEqual(res_argv[idx - 1], "TRUE")
         rows = self.events_of(sb, "dextro", wait=3)
-        self.assertEqual(rows[0]["argv"], ["--mode", "dex"])
+        self.assertEqual(rows[0]["argv"], ["--mode", "dex", "--transport", "usb"])
 
     def test_dialog_uses_connected_phone_model_from_adb(self) -> None:
         sb = self.sandbox(
@@ -1221,51 +1245,63 @@ class WatchTests(SandboxCase):
         self.assertIn('tap "Allow"', argv[argv.index("--text") + 1])
         self.assertEqual(sb.events("dextro"), [])
 
-    def test_dialog_skip_runs_last_choice_without_zenity(self) -> None:
-        sb = self.sandbox({"track": [["frame", ["R5GX4K1AB2CD"]]]})
-        sb.write("dextro.local.toml", '[dialog]\nskip = true\nlast = "mirror"\n')
-        sb.stub_dextro()
-        res = sb.watch("--once", timeout=10)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(sb.events("zenity"), [])
-        self.assertIn("dialog skipped", res.stderr)
-        rows = self.events_of(sb, "dextro", wait=3)
-        self.assertEqual(rows[0]["argv"], ["--mode", "mirror"])
-
-    def test_dialog_skip_charge_does_not_launch_dextro(self) -> None:
-        sb = self.sandbox({"track": [["frame", ["R5GX4K1AB2CD"]]]})
-        sb.write("dextro.local.toml", '[dialog]\nskip = true\nlast = "charge"\n')
-        sb.stub_dextro()
-        res = sb.watch("--once", timeout=10)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(sb.events("zenity"), [])
-        self.assertEqual(sb.events("dextro"), [])
-        self.assertIn("Charge & transfer only", res.stdout)
-
-    def test_always_last_choice_persists_skip_and_preserves_wifi(self) -> None:
+    def test_preexisting_dialog_skip_still_prompts(self) -> None:
         sb = self.sandbox(
             {
                 "track": [["frame", ["R5GX4K1AB2CD"]]],
-                "zenity": "Always run last choice (mirror) and skip this dialog",
+                "zenity": "Mirror phone screen",
             }
         )
-        sb.write(
-            "dextro.local.toml",
-            '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n\n[dialog]\nskip = false\nlast = "mirror"\n',
+        original = '[dialog]\nskip = true\nlast = "dex"\n'
+        sb.write("dextro.local.toml", original)
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1)
+        self.assertNotIn("dialog skipped", res.stderr)
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "usb"])
+        self.assertEqual((sb.dir / "dextro.local.toml").read_text(), original)
+
+    def test_charge_choice_does_not_launch_dextro_or_write_dialog_section(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": "Charge & transfer only",
+            }
         )
         sb.stub_dextro()
         res = sb.watch("--once", timeout=10)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(
-            "Always run last choice (mirror) and skip this dialog",
-            sb.events("zenity")[0]["argv"],
+        self.assertEqual(len(sb.events("zenity")), 1)
+        self.assertEqual(sb.events("dextro"), [])
+        self.assertIn("Charge & transfer only", res.stdout)
+        self.assertFalse((sb.dir / "dextro.local.toml").exists())
+
+    def test_normal_choice_never_sets_skip_or_writes_dialog_section(self) -> None:
+        sb = self.sandbox(
+            {
+                "track": [["frame", ["R5GX4K1AB2CD"]]],
+                "zenity": "Mirror phone screen",
+            }
+        )
+        original = '[wifi]\nhost = "192.168.1.50"\nadb_port = 5556\n'
+        sb.write("dextro.local.toml", original)
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1)
+        self.assertFalse(
+            any("Always run last choice" in tok or "skip this dialog" in tok for tok in zen[0]["argv"])
         )
         rows = self.events_of(sb, "dextro", wait=3)
-        self.assertEqual(rows[0]["argv"], ["--mode", "mirror"])
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "usb"])
         saved = (sb.dir / "dextro.local.toml").read_text()
-        self.assertIn("skip = true", saved)
-        self.assertIn('last = "mirror"', saved)
-        self.assertIn('host = "192.168.1.50"', saved)
+        self.assertEqual(saved, original)
+        self.assertNotIn("[dialog]", saved)
+        self.assertNotIn("skip", saved)
 
     def test_resolution_change_persists_preserves_sections_and_preselects_next(self) -> None:
         sb = self.sandbox(
@@ -1283,7 +1319,7 @@ class WatchTests(SandboxCase):
         res = sb.watch("--once", timeout=10)
         self.assertEqual(res.returncode, 0, res.stderr)
         rows = self.events_of(sb, "dextro", wait=3)
-        self.assertEqual(rows[0]["argv"], ["--mode", "dex"])
+        self.assertEqual(rows[0]["argv"], ["--mode", "dex", "--transport", "usb"])
 
         saved = (sb.dir / "dextro.local.toml").read_text()
         self.assertIn("[display]", saved)
@@ -1436,6 +1472,96 @@ class WatchTests(SandboxCase):
         )
         res = sb.watch(timeout=20)
         self.assertEqual(len(sb.events("zenity")), 1, res.stderr)
+
+    def test_wifi_then_usb_same_phone_prompts_for_usb(self) -> None:
+        wifi_serial = "adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp"
+        usb_serial = "R5GX4K1AB2CD"
+        sb = self.sandbox(
+            {
+                "serialno": "R5GX4K1AB2CD",
+                "zenity": ["cancel", "Mirror phone screen"],
+                "track": [
+                    ["frame", [wifi_serial]],
+                    ["sleep", 0.5],
+                    ["frame", [wifi_serial, usb_serial]],
+                    ["sleep", 1.0],
+                ],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch(timeout=20)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 2, res.stderr)
+        self.assertIn("SM-S938B connected via Wi-Fi", zen[0]["argv"])
+        self.assertIn("SM-S938B connected via USB", zen[1]["argv"])
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "usb"])
+
+    def test_usb_then_wifi_same_phone_does_not_open_second_dialog(self) -> None:
+        wifi_serial = "adb-R5GX4K1AB2CD-aB3xYz._adb-tls-connect._tcp"
+        usb_serial = "R5GX4K1AB2CD"
+        sb = self.sandbox(
+            {
+                "serialno": "R5GX4K1AB2CD",
+                "zenity": "cancel",
+                "track": [
+                    ["frame", [usb_serial]],
+                    ["sleep", 4.0],
+                    ["frame", [usb_serial, wifi_serial]],
+                    ["sleep", 1.0],
+                ],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch(timeout=20)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1, res.stderr)
+        self.assertIn("SM-S938B connected via USB", zen[0]["argv"])
+        self.assertIn("same phone already present over USB", res.stderr)
+
+    def test_both_wifi_and_usb_together_prefer_usb_serial(self) -> None:
+        wifi_serial = "192.168.1.50:5555"
+        usb_serial = "R5GX4K1AB2CD"
+        sb = self.sandbox(
+            {
+                "serialno": "R5GX4K1AB2CD",
+                "zenity": "Mirror phone screen",
+                "track": [["frame", [wifi_serial, usb_serial]], ["sleep", 1.0]],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch("--once", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 1, res.stderr)
+        self.assertIn("SM-S938B connected via USB", zen[0]["argv"])
+        rows = self.events_of(sb, "dextro", wait=3)
+        self.assertEqual(rows[0]["argv"], ["--mode", "mirror", "--transport", "usb"])
+
+    def test_two_different_phones_both_prompt(self) -> None:
+        sb = self.sandbox(
+            {
+                "serialno": {
+                    "PHONE_A_USB": "SERIAL_A",
+                    "192.168.1.200:5555": "SERIAL_B",
+                },
+                "model": {
+                    "PHONE_A_USB": "SM-S938B",
+                    "192.168.1.200:5555": "Pixel 9",
+                },
+                "zenity": "cancel",
+                "track": [["frame", ["PHONE_A_USB", "192.168.1.200:5555"]], ["sleep", 1.0]],
+            }
+        )
+        sb.stub_dextro()
+        res = sb.watch(timeout=20)
+        zen = sb.events("zenity")
+        self.assertEqual(len(zen), 2, res.stderr)
+        texts = {ev["argv"][ev["argv"].index("--text") + 1] for ev in zen}
+        self.assertEqual(
+            texts,
+            {"SM-S938B connected via USB", "Pixel 9 connected via Wi-Fi"},
+        )
 
     def test_launched_dextro_is_reaped(self) -> None:
         sb = self.sandbox(

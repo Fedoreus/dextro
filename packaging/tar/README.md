@@ -9,9 +9,10 @@ cd dextro-<version>
 # or: ./packaging/tar/install.sh --prefix /some/dir
 ```
 
-The script copies `dextro` and `dextro-watch`, installs and starts the
-`dextro-watch.service` user unit, and sets the Flatpak USB override for
-`com.genymobile.scrcpy`. Check the link with `dextro --status`.
+The script copies `dextro` and `dextro-watch`, installs the desktop entry and
+icon under `~/.local/share/`, installs and starts the `dextro-watch.service`
+user unit, and sets the Flatpak USB override for `com.genymobile.scrcpy`. Check
+the link with `dextro --status`.
 
 To remove Dextro (keeping `dextro.local.toml`):
 

@@ -31,7 +31,7 @@ if os.environ.get("APPIMAGE"):
 else:
     if (REPO_ROOT / "dextro.toml").exists() or (REPO_ROOT / "dextro.local.toml").exists():
         CONFIG_DIR = REPO_ROOT
-    elif REPO_ROOT == Path.home() / ".local":
+    elif REPO_ROOT.resolve() == (Path.home() / ".local").resolve():
         CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dextro"
     else:
         CONFIG_DIR = REPO_ROOT
@@ -42,19 +42,6 @@ DEBOUNCE_SECS = 3.0
 ACTION_DEX = "DeX desktop on this screen"
 ACTION_MIRROR = "Mirror phone screen"
 ACTION_CHARGE = "Charge & transfer only"
-
-VALID_DIALOG_ACTIONS = ("dex", "mirror", "charge")
-
-
-def format_always_action(last: str) -> str:
-    """Plain-language radiolist label naming the saved action (no fake checkbox)."""
-    return f"Always run last choice ({last}) and skip this dialog"
-
-
-def is_always_action(choice: str) -> bool:
-    return choice.startswith("Always run last choice (") and choice.endswith(
-        ") and skip this dialog"
-    )
 
 DEFAULT_DISPLAY = (1440, 900, 240)
 
@@ -143,6 +130,11 @@ def is_wifi_serial(serial: str) -> bool:
     return ":" in serial or serial.endswith("._tcp")
 
 
+def transport_key(serial: str) -> str:
+    """Return 'wifi' or 'usb' for an ADB serial."""
+    return "wifi" if is_wifi_serial(serial) else "usb"
+
+
 def transport_label(serial: str) -> str:
     """Cheaply identify the transport from the ADB serial."""
     return "Wi-Fi" if is_wifi_serial(serial) else "USB"
@@ -191,29 +183,6 @@ def load_display_prefs() -> tuple[int, int, int]:
     return width, height, dpi
 
 
-def load_dialog_prefs() -> tuple[bool, str]:
-    """Read [dialog] skip and last from dextro.toml overlaid with dextro.local.toml."""
-    skip = False
-    last = "dex"
-    for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
-        if not path.exists():
-            continue
-        try:
-            with path.open("rb") as fh:
-                data = tomllib.load(fh)
-        except (OSError, ValueError) as exc:
-            log(f"warning: could not read {path.name}: {exc}")
-            continue
-        dialog = data.get("dialog")
-        if not isinstance(dialog, dict):
-            continue
-        if isinstance(dialog.get("skip"), bool):
-            skip = dialog["skip"]
-        if dialog.get("last") in VALID_DIALOG_ACTIONS:
-            last = dialog["last"]
-    return skip, last
-
-
 def _format_toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -222,21 +191,30 @@ def _format_toml_value(value: Any) -> str:
     if isinstance(value, float):
         return repr(value)
     if isinstance(value, str):
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        simple = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+        escaped = "".join(
+            simple.get(ch) or (f"\\u{ord(ch):04x}" if ord(ch) < 0x20 or ord(ch) == 0x7F else ch)
+            for ch in value
+        )
         return f'"{escaped}"'
     raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
 
 
-def load_local_config() -> dict[str, Any]:
-    """Load existing dextro.local.toml, or an empty dict if missing or unreadable."""
+def load_local_config() -> dict[str, Any] | None:
+    """Load dextro.local.toml: {} if missing, None if it exists but cannot be parsed.
+
+    None tells the caller not to rewrite the file, so a typo of mine is never
+    replaced by a near-empty file.
+    """
     if not LOCAL_CONFIG_PATH.exists():
         return {}
     try:
         with LOCAL_CONFIG_PATH.open("rb") as fh:
             loaded = tomllib.load(fh)
-        return loaded if isinstance(loaded, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as exc:
+        log(f"warning: not rewriting {LOCAL_CONFIG_PATH.name}, could not read it: {exc}")
+        return None
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def write_local_config(data: dict[str, Any]) -> bool:
@@ -259,55 +237,34 @@ def write_local_config(data: dict[str, Any]) -> bool:
 
     try:
         LOCAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        LOCAL_CONFIG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp = LOCAL_CONFIG_PATH.with_name(f".{LOCAL_CONFIG_PATH.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, LOCAL_CONFIG_PATH)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         return True
     except OSError as exc:
         log(f"warning: could not write {LOCAL_CONFIG_PATH.name}: {exc}")
         return False
 
 
-def save_local_updates(
-    *,
-    dialog: tuple[str, bool] | None = None,
-    display: tuple[int, int, int] | None = None,
-) -> bool:
-    """Persist changed [dialog] and/or [display] settings into dextro.local.toml."""
-    if dialog is None and display is None:
-        return True
-
-    data = load_local_config()
-    if dialog is not None:
-        last, skip = dialog
-        dialog_table = data.get("dialog")
-        if not isinstance(dialog_table, dict):
-            dialog_table = {}
-        dialog_table["skip"] = skip
-        dialog_table["last"] = last
-        data["dialog"] = dialog_table
-
-    if display is not None:
-        width, height, dpi = display
-        display_table = data.get("display")
-        if not isinstance(display_table, dict):
-            display_table = {}
-        display_table["width"] = width
-        display_table["height"] = height
-        display_table["dpi"] = dpi
-        data["display"] = display_table
-
-    return write_local_config(data)
-
-
-def save_dialog_prefs(last: str, skip: bool) -> bool:
-    """Persist [dialog] skip and last into dextro.local.toml while keeping other sections."""
-    return save_local_updates(dialog=(last, skip))
-
-
 def save_display_prefs(width: int, height: int, dpi: int) -> bool:
-    """Persist [display] width, height, dpi if they differ from the effective config."""
-    if (width, height, dpi) == load_display_prefs():
-        return True
-    return save_local_updates(display=(width, height, dpi))
+    """Persist [display] width, height, dpi into dextro.local.toml while keeping other sections."""
+    data = load_local_config()
+    if data is None:
+        return False
+    display_table = data.get("display")
+    if not isinstance(display_table, dict):
+        display_table = {}
+    display_table["width"] = width
+    display_table["height"] = height
+    display_table["dpi"] = dpi
+    data["display"] = display_table
+    return write_local_config(data)
 
 
 def format_dialog_text(
@@ -333,7 +290,6 @@ def show_dialog(
     serial: str = "",
     state: str = "device",
     model: str | None = None,
-    last: str = "dex",
 ) -> str | None:
     """Show the Dextro mode dialog and return the chosen row or None."""
     text = format_dialog_text(serial, state=state, model=model)
@@ -341,8 +297,8 @@ def show_dialog(
         zenity,
         "--list",
         "--radiolist",
-        "--width=460",
-        "--height=300",
+        "--width=320",
+        "--height=200",
         "--title",
         "Dextro",
         "--text",
@@ -361,8 +317,6 @@ def show_dialog(
         ACTION_MIRROR,
         "FALSE",
         ACTION_CHARGE,
-        "FALSE",
-        format_always_action(last),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
@@ -389,8 +343,8 @@ def show_resolution_dialog(
         zenity,
         "--list",
         "--radiolist",
-        "--width=460",
-        "--height=340",
+        "--width=360",
+        "--height=300",
         "--title",
         "Dextro",
         "--text",
@@ -444,8 +398,9 @@ def dispatch_action(
         return
 
     cmd = [str(DEXTRO_BIN), "--mode", action]
-    if is_wifi_serial(serial):
-        cmd.extend(["--transport", "wifi"])
+    # Name the transport of the phone that triggered the dialog, so a saved
+    # transport = "wifi" never hijacks a freshly plugged USB phone.
+    cmd.extend(["--transport", "wifi" if is_wifi_serial(serial) else "usb"])
     if action == "dex" and resolution is not None:
         width, height, dpi = resolution
         cmd.extend(["--resolution", f"{width}x{height}@{dpi}"])
@@ -470,18 +425,9 @@ def dispatch_choice(
     zenity: str | None = None,
     model: str | None = None,
 ) -> None:
-    """Act on the user's dialog selection and update saved preferences when changed."""
+    """Act on the user's dialog selection and save [display] when changed."""
     if choice is None:
         log(f"{serial}: dialog dismissed")
-        return
-
-    current_skip, current_last = load_dialog_prefs()
-
-    if is_always_action(choice):
-        if not current_skip:
-            save_dialog_prefs(last=current_last, skip=True)
-        log(f"{serial}: selected '{choice}', saved [dialog] skip=true last='{current_last}'")
-        dispatch_action(current_last, serial)
         return
 
     action = CHOICE_TO_ACTION.get(choice)
@@ -489,8 +435,6 @@ def dispatch_choice(
         log(f"{serial}: unrecognized dialog choice {choice!r}")
         return
 
-    dialog_update = (action, False) if (current_last != action or current_skip) else None
-    display_update: tuple[int, int, int] | None = None
     fallback_resolution: tuple[int, int, int] | None = None
 
     if action == "dex" and zenity is not None:
@@ -504,16 +448,12 @@ def dispatch_choice(
             log(f"{serial}: unrecognized resolution choice {res_choice!r}")
             return
         if chosen_display != current_display:
-            display_update = chosen_display
             log(
                 f"{serial}: resolution changed to "
                 f"{chosen_display[0]}x{chosen_display[1]}@{chosen_display[2]}"
             )
-
-    if dialog_update is not None or display_update is not None:
-        written = save_local_updates(dialog=dialog_update, display=display_update)
-        if not written and display_update is not None:
-            fallback_resolution = display_update
+            if not save_display_prefs(*chosen_display):
+                fallback_resolution = chosen_display
 
     dispatch_action(action, serial, resolution=fallback_resolution)
 
@@ -567,13 +507,14 @@ def main(argv: list[str] | None = None) -> int:
 
     lock = threading.Lock()
     present_states: dict[str, str] = {}
-    last_seen: dict[str, float] = {}
-    last_prompted: dict[str, float] = {}
-    active_dialogs: set[str] = set()
+    last_seen: dict[tuple[str, str], float] = {}
+    last_prompted: dict[tuple[str, str], float] = {}
+    last_prompted_serial: dict[str, float] = {}
+    active_dialogs: set[tuple[str, str]] = set()
     active_serials: set[str] = set()
     identity_cache: dict[str, str] = {}
     model_cache: dict[str, str] = {}
-    present_keys: dict[str, str] = {}
+    present_dedupe_keys: dict[str, tuple[str, str]] = {}
 
     def identity(serial: str) -> str:
         """One phone shows up under two ADB serials (ip:port and its mDNS name), so I key by the phone's own serial number."""
@@ -617,19 +558,14 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return None
 
-    def prompt_worker(serial: str, key: str, state: str = "device") -> None:
+    def prompt_worker(serial: str, dedupe_key: tuple[str, str], state: str = "device") -> None:
         try:
-            skip, last = load_dialog_prefs()
-            if skip and state == "device":
-                log(f"{serial}: dialog skipped ([dialog].skip = true), running last choice '{last}'")
-                dispatch_action(last, serial)
-                return
             model = device_model(serial) if state == "device" else None
-            choice = show_dialog(zenity, serial, state=state, model=model, last=last)
+            choice = show_dialog(zenity, serial, state=state, model=model)
             dispatch_choice(choice, serial, zenity=zenity, model=model)
         finally:
             with lock:
-                active_dialogs.discard(key)
+                active_dialogs.discard(dedupe_key)
                 active_serials.discard(serial)
 
     log("watching adb track-devices")
@@ -643,26 +579,35 @@ def main(argv: list[str] | None = None) -> int:
                 if state in ("device", "unauthorized")
             }
 
-            # Resolve identities outside the lock: getprop can take seconds
+            # Resolve phone identities outside the lock: getprop can take seconds
             # and cannot run while a device is unauthorized.
             keys = {
                 serial: (identity(serial) if state == "device" else serial)
                 for serial, state in sorted(watched.items())
             }
+            dedupe_keys = {
+                serial: (keys[serial], transport_key(serial))
+                for serial in watched
+            }
 
             with lock:
                 departed = set(present_states) - set(watched)
                 for serial in sorted(departed):
-                    key = present_keys.get(serial, serial)
+                    dkey = present_dedupe_keys.get(serial, (serial, transport_key(serial)))
                     log(f"{serial}: left {present_states[serial]} state")
-                    if key not in keys.values():
-                        last_seen[key] = now
+                    if dkey not in dedupe_keys.values():
+                        last_seen[dkey] = now
 
+                # Process USB arrivals before Wi-Fi so that when both transports
+                # of the same phone appear together, USB wins the dialog.
                 arrived = sorted(
-                    serial
-                    for serial, state in watched.items()
-                    if serial not in present_states
-                    or (present_states[serial] == "unauthorized" and state == "device")
+                    (
+                        serial
+                        for serial, state in watched.items()
+                        if serial not in present_states
+                        or (present_states[serial] == "unauthorized" and state == "device")
+                    ),
+                    key=lambda serial: (is_wifi_serial(serial), serial),
                 )
                 still_present = {
                     serial
@@ -670,50 +615,63 @@ def main(argv: list[str] | None = None) -> int:
                     if serial in present_states and present_states[serial] == state
                 }
                 present_states = watched
-                present_keys = keys
+                present_dedupe_keys = dedupe_keys
 
-                to_prompt: list[tuple[str, str, str]] = []
+                to_prompt: list[tuple[str, tuple[str, str], str]] = []
                 for serial in arrived:
                     state = watched[serial]
-                    key = keys[serial]
-                    if any(keys[other] == key for other in still_present):
-                        log(f"{serial}: same phone already present as another serial ({key}), ignoring")
+                    phone_id = keys[serial]
+                    transport = transport_key(serial)
+                    dkey = dedupe_keys[serial]
+                    if is_wifi_serial(serial):
+                        if any(
+                            keys[other] == phone_id and not is_wifi_serial(other)
+                            for other in watched
+                        ):
+                            log(f"{serial}: same phone already present over USB ({phone_id}), ignoring")
+                            continue
+                        if any(dedupe_keys[other] == dkey for other in still_present):
+                            log(f"{serial}: same phone already present over Wi-Fi ({phone_id}), ignoring")
+                            continue
+                    else:
+                        if any(dedupe_keys[other] == dkey for other in still_present):
+                            log(f"{serial}: same phone already present over USB ({phone_id}), ignoring")
+                            continue
+                    if dkey in active_dialogs or serial in active_serials:
+                        log(f"{serial}: dialog already open for {phone_id} ({transport}), ignoring")
                         continue
-                    if key in active_dialogs or serial in active_serials:
-                        log(f"{serial}: dialog already open for {key}, ignoring")
-                        continue
-                    if now - last_seen.get(key, float("-inf")) < DEBOUNCE_SECS:
+                    if now - last_seen.get(dkey, float("-inf")) < DEBOUNCE_SECS:
                         log(f"{serial}: debounced (seen within {DEBOUNCE_SECS:.0f}s)")
                         continue
                     prev_prompt = max(
-                        last_prompted.get(key, float("-inf")),
-                        last_prompted.get(serial, float("-inf")),
+                        last_prompted.get(dkey, float("-inf")),
+                        last_prompted_serial.get(serial, float("-inf")),
                     )
                     if now - prev_prompt < DEBOUNCE_SECS:
                         log(f"{serial}: debounced (prompted within {DEBOUNCE_SECS:.0f}s)")
                         continue
-                    active_dialogs.add(key)
+                    active_dialogs.add(dkey)
                     active_serials.add(serial)
-                    last_prompted[key] = now
-                    last_prompted[serial] = now
-                    to_prompt.append((serial, key, state))
+                    last_prompted[dkey] = now
+                    last_prompted_serial[serial] = now
+                    to_prompt.append((serial, dkey, state))
 
             if args.once:
                 if not to_prompt:
                     log("no device ready in initial snapshot, exiting (--once)")
                     return 0
-                serial, key, state = to_prompt[0]
+                serial, dkey, state = to_prompt[0]
                 label = "ready" if state == "device" else state
                 log(f"{serial}: device {label} (--once)")
-                prompt_worker(serial, key, state)
+                prompt_worker(serial, dkey, state)
                 return 0
 
-            for serial, key, state in to_prompt:
+            for serial, dkey, state in to_prompt:
                 label = "ready" if state == "device" else state
                 log(f"{serial}: device {label}")
                 thread = threading.Thread(
                     target=prompt_worker,
-                    args=(serial, key, state),
+                    args=(serial, dkey, state),
                     daemon=True,
                 )
                 thread.start()
